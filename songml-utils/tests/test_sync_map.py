@@ -151,6 +151,7 @@ def test_no_sync_markup_without_the_panel(kw: dict) -> None:
     assert "songml-sync" not in page
     assert "songml-playhead" not in page
     assert "mix-follow" not in page
+    assert "songml-tap-pending" not in page
 
 
 def test_follow_button_starts_disabled() -> None:

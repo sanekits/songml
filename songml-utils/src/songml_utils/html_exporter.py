@@ -392,6 +392,13 @@ _MIX_CSS = """
 #songml-playhead[hidden]{display:none}
 #songml-playhead.playing{background:rgba(255,109,0,.25)}
 #songml-playhead.stopped{border:3px solid #ff6d00}
+#songml-tap-pending{position:absolute;z-index:800;pointer-events:none;border-radius:3px;
+  border:3px dashed #ff6d00}
+#songml-tap-pending[hidden]{display:none}
+body.sync-tap .song .strip{cursor:pointer}
+/* A long press at the touchscreen would select chord text; a drag over selected text
+   starts drag-and-drop and swallows the next tap. */
+.song .strip{-webkit-user-select:none;user-select:none}
 #songml-mix .mix-follow.lit{background:#ff6d00;color:#202124;font-weight:700}
 """
 
@@ -525,15 +532,19 @@ _MIX_JS = """
     return text + (SYNC.lb1 !== 1 ? ' \\u00b7 chart ' + b.bar : '') + ' \\u00b7 ' + b.section;
   }
 
-  function placeBox(idx, mode) {
+  function cover(el, idx) {  // put el over bar idx: its .bar-num column, its strip's height
     var cell = chartBars[idx].el.getBoundingClientRect();
     var strip = chartBars[idx].strip.getBoundingClientRect();
-    box.style.left = (cell.left + window.scrollX) + 'px';
-    box.style.width = cell.width + 'px';
-    box.style.top = (strip.top + window.scrollY) + 'px';
-    box.style.height = strip.height + 'px';
+    el.style.left = (cell.left + window.scrollX) + 'px';
+    el.style.width = cell.width + 'px';
+    el.style.top = (strip.top + window.scrollY) + 'px';
+    el.style.height = strip.height + 'px';
+    el.hidden = false;
+  }
+
+  function placeBox(idx, mode) {
+    cover(box, idx);
     box.className = mode;
-    box.hidden = false;
   }
 
   function drawPlayhead() {
@@ -687,14 +698,66 @@ _MIX_JS = """
   function relayout() {  // bar cells moved: re-place the box
     shown = null;
     drawPlayhead();
+    if (pendIdx !== null) cover(pend, pendIdx);
   }
 
-  function flash(text) {
+  function flash(text, ms) {
+    ms = ms || 4000;
     flashMsg = text;
-    flashUntil = Date.now() + 4000;
+    flashUntil = Date.now() + ms;
     showMsg();
-    setTimeout(showMsg, 4050);
+    setTimeout(showMsg, ms + 50);
   }
+
+  // -- Slice T3: tap a bar (design §5) ----------------------------------------------------
+  // Stopped only. The tapped bar gets a pending outline at once; the stopped outline then
+  // lands where Live reports, from the locate's re-read. The page never shows a position
+  // it only asked for.
+  var pend = document.createElement('div');
+  pend.id = 'songml-tap-pending';
+  pend.hidden = true;
+  document.body.appendChild(pend);
+  var pendIdx = null;   // chartBars index awaiting the locate's re-read
+  var downAt = null;    // where the last press went down, to tell a tap from a drag
+
+  function tapState() {  // '' when a tap may locate, 'playing', or 'off' (ignored)
+    var s = state;
+    if (!s || s.live !== 'ok' || busy || editOpen() || !chartBars.length || syncReason(s)) {
+      return 'off';
+    }
+    if (s.playing === true) return 'playing';
+    return s.playing === false ? '' : 'off';
+  }
+
+  function barAt(e) {  // chartBars index under a tap: its strip, then the bar's column
+    var strip = e.target && e.target.closest ? e.target.closest('.song .strip') : null;
+    if (!strip) return -1;
+    for (var i = 0; i < chartBars.length; i++) {
+      if (chartBars[i].strip !== strip) continue;
+      var r = chartBars[i].el.getBoundingClientRect();
+      if (e.clientX >= r.left && e.clientX < r.right) return i;
+    }
+    return -1;
+  }
+
+  async function onTap(e) {
+    var idx = barAt(e);
+    var moved = downAt && Math.abs(e.clientX - downAt.x) + Math.abs(e.clientY - downAt.y) > 10;
+    downAt = null;
+    if (idx < 0 || moved) return;  // a drag isn't a tap (§5.1)
+    var st = tapState();
+    if (st === 'playing') { flash('stop first to move the playhead', 2000); return; }
+    if (st || chartBars[idx].beat < 0) return;  // before Live's bar 1 under Live-Bar-1:
+    pendIdx = idx;
+    cover(pend, idx);
+    await command('locate', { beat: chartBars[idx].beat });
+    pendIdx = null;
+    pend.hidden = true;
+  }
+  document.addEventListener('pointerdown', function (e) {
+    downAt = { x: e.clientX, y: e.clientY };
+  }, true);
+  document.addEventListener('click', onTap);
 
   function setExpanded(on) {
     expanded = on;
@@ -750,6 +813,7 @@ _MIX_JS = """
     if (s) statusMsg = up ? '' : (s.reason || 'mixroom Live not answering');
     showMsg();
     if (!s) {
+      document.body.classList.remove('sync-tap');
       [playBtn, stopBtn, homeBtn, prevBtn, nextBtn].forEach(function (b) { b.disabled = true; });
       Array.prototype.forEach.call(grid.querySelectorAll('.mix-tile'),
                                    function (b) { b.disabled = true; });
@@ -772,6 +836,7 @@ _MIX_JS = """
       fitBody();
     }
     var byIndex = {};
+    document.body.classList.toggle('sync-tap', tapState() === '');
     s.tracks.forEach(function (t) { byIndex[t.index] = t; });
     Array.prototype.forEach.call(grid.querySelectorAll('.mix-tile'), function (b) {
       var t = byIndex[Number(b.dataset.index)];
@@ -854,10 +919,18 @@ _MIX_JS = """
     schedule(0);  // pick up the 4 Hz rate at once after Play
   }
 
-  function locateBar(bar) {  // bar is a 1-based Live bar
+  async function panelLocate(beat, btn) {
+    // §5.3: Les's own locate may move the stopped playhead off-screen; bring its row
+    // back. The box re-placed from the re-read state does it (autoScroll's wantPlace).
+    wantPlace = true;
+    await command('locate', { beat: beat }, btn);
+    wantPlace = false;
+  }
+
+  function locateBar(bar, btn) {  // bar is a 1-based Live bar
     var len = barLen(state);
     if (len === null) return;
-    return command('locate', { beat: Math.max(0, (bar - 1) * len) });
+    return panelLocate(Math.max(0, (bar - 1) * len), btn);
   }
 
   function onMute(b) {
@@ -872,14 +945,14 @@ _MIX_JS = """
     command('play', null, playBtn);
   });
   stopBtn.addEventListener('click', function () { command('stop', null, stopBtn); });
-  homeBtn.addEventListener('click', function () { command('locate', { beat: 0 }, homeBtn); });
+  homeBtn.addEventListener('click', function () { panelLocate(0, homeBtn); });
   prevBtn.addEventListener('click', function () {
     // From mid-bar, back to this bar's start; from a bar start, the previous bar.
     var len = barLen(state), bar = curBar(state);
     var atStart = Math.abs(state.beat - (bar - 1) * len) < 1e-3;
-    locateBar(Math.max(1, atStart ? bar - 1 : bar));
+    locateBar(Math.max(1, atStart ? bar - 1 : bar), prevBtn);
   });
-  nextBtn.addEventListener('click', function () { locateBar(curBar(state) + 1); });
+  nextBtn.addEventListener('click', function () { locateBar(curBar(state) + 1, nextBtn); });
   toggleBtn.addEventListener('click', function () { setExpanded(!expanded); });
   document.addEventListener('visibilitychange', function () {
     if (document.hidden) clearTimeout(pollTimer); else schedule(0);
