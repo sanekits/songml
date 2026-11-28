@@ -392,6 +392,7 @@ _MIX_CSS = """
 #songml-playhead[hidden]{display:none}
 #songml-playhead.playing{background:rgba(255,109,0,.25)}
 #songml-playhead.stopped{border:3px solid #ff6d00}
+#songml-mix .mix-follow.lit{background:#ff6d00;color:#202124;font-weight:700}
 """
 
 _MIX_JS = """
@@ -411,6 +412,7 @@ _MIX_JS = """
   var metaEl = $('mix-meta'), liveEl = $('mix-live'), liveText = $('mix-live-text');
   var msgEl = $('mix-msg'), toggleBtn = $('mix-toggle'), grid = $('mix-grid');
   var homeBtn = $('mix-home'), prevBtn = $('mix-prev'), nextBtn = $('mix-next');
+  var followBtn = $('mix-follow');
 
   var state = null;          // last state read from the server
   var renderedRev = null;    // tracks_rev the mute grid was built for
@@ -545,9 +547,11 @@ _MIX_JS = """
     // While playing, an anchor older than 1.5 s is stale: no box until the next one.
     var live = up && !reason && !editOpen() && anchor !== null &&
       !(anchor.playing && now - anchor.t0 > 1500);
+    if (paused && !(live && anchor.playing)) setPaused(false);
     if (!live) {
       box.hidden = true;
       shown = null;
+      wantPlace = false;  // no box, no row to bring into view
       return;
     }
     var est = estimate(now), idx = barIndex(est);
@@ -561,12 +565,113 @@ _MIX_JS = """
     if (idx < 0 || idx >= chartBars.length) {
       box.hidden = true;
       shown = null;
+      wantPlace = false;  // no box, no row to bring into view
       return;
     }
-    if (idx !== shown || mode !== shownMode || box.hidden) placeBox(idx, mode);
+    var moved = idx !== shown || mode !== shownMode || box.hidden;
+    if (moved) placeBox(idx, mode);
     shown = idx;
     shownMode = mode;
+    if (moved) autoScroll(idx);
   }
+
+  // -- Slice T2: auto-scroll (design §4) ------------------------------------------------
+  // A row is a .strip. The visible region is the viewport above the panel. Checked only
+  // when the box moves (a bar change, a jump, or a relayout), never per frame.
+  var strips = Array.prototype.slice.call(document.querySelectorAll('.song .strip'));
+  chartBars.forEach(function (b) { b.row = strips.indexOf(b.strip); });
+  var paused = false;        // a user scroll paused follow (§4.2); only while playing
+  var wantPlace = false;     // bring the box's row into view on its next placement
+  var lastIdx = null, lastPlaying = false;  // what autoScroll last saw: tells a bar change
+  var ownTo = null, ownUntil = 0;  // our own smooth scroll in flight, and its target
+
+  function viewRows() {  // strip rects as they will be once our own scroll lands
+    var shift = ownTo !== null && performance.now() < ownUntil ? ownTo - window.scrollY : 0;
+    var v = { y: window.scrollY + shift, bottom: window.innerHeight - panel.offsetHeight,
+              first: -1, last: -1, rects: [] };
+    strips.forEach(function (el, i) {
+      var r = el.getBoundingClientRect(), top = r.top - shift, bot = r.bottom - shift;
+      v.rects.push({ top: top, bottom: bot });
+      if (v.first < 0 && bot > 0) v.first = i;          // first (maybe partly) visible
+      if (bot > 0 && bot <= v.bottom) v.last = i;       // last fully visible bottom
+    });
+    v.few = v.last < 0 || v.last - v.first <= 1;  // only one or two rows fit
+    return v;
+  }
+
+  function inView(v, row) {
+    var r = v.rects[row];
+    return r.top < v.bottom && r.bottom > 0;
+  }
+
+  function scrollToY(y) {
+    var max = document.documentElement.scrollHeight - window.innerHeight;
+    y = Math.round(Math.max(0, Math.min(max, y)));  // the browser clamps at the end anyway
+    if (Math.abs(y - window.scrollY) < 1) return;
+    ownTo = y;
+    ownUntil = performance.now() + 800;
+    window.scrollTo({ top: y, behavior: 'smooth' });
+  }
+
+  function placeRow(v, row) {  // §4.3: second from the top, or the top for the first row
+    if (v.few) scrollToY(v.y + v.rects[row].top);  // second from the top would hide it
+    else scrollToY(row > 0 ? v.y + v.rects[row - 1].top : 0);
+  }
+
+  function autoScroll(idx) {
+    // Play counts as entering the row it starts in.
+    var barChanged = idx !== lastIdx || (anchor.playing && !lastPlaying);
+    lastIdx = idx;
+    lastPlaying = anchor.playing;
+    var row = chartBars[idx].row, v = viewRows();
+    if (wantPlace) {  // Follow pressed (§4.2) or Les's own locate (§5.3)
+      wantPlace = false;
+      if (!inView(v, row)) { placeRow(v, row); return; }
+    }
+    if (!anchor.playing) return;  // stopped: never scrolls on its own
+    if (!inView(v, row)) {        // jump, re-entry, load while playing, tray over the row
+      if (!paused) placeRow(v, row);
+      return;
+    }
+    if (!barChanged) return;
+    // The second-to-last visible row; the first row when only one or two fit.
+    if (row < (v.few ? v.first : v.last - 1)) return;
+    if (paused) setPaused(false);  // caught up with the view Les scrolled to
+    // One row: the strip after the first visible one goes to the top. When only one or
+    // two rows fit, that's the current row itself (§4.1).
+    var to = v.few ? row : v.first + 1;
+    if (to < strips.length) scrollToY(v.y + v.rects[to].top);
+  }
+
+  function setPaused(on) {
+    paused = on;
+    followBtn.disabled = !on;
+    followBtn.classList.toggle('lit', on);
+  }
+
+  // User scrolls, not 'scroll' events (our own scrolling fires those too). Scrolls inside
+  // the panel (the mute tray) and in the editor don't count.
+  var NAV_KEYS = ['PageUp', 'PageDown', 'ArrowUp', 'ArrowDown', 'Home', 'End', ' '];
+  function userScroll(e) {
+    if (paused || !anchor || !anchor.playing || editOpen()) return;
+    if (e.target && e.target.nodeType === 1 && panel.contains(e.target)) return;
+    setPaused(true);
+  }
+  window.addEventListener('wheel', function (e) { if (!e.ctrlKey) userScroll(e); },
+                          { passive: true });
+  window.addEventListener('touchmove', userScroll, { passive: true });
+  window.addEventListener('keydown', function (e) {
+    if (NAV_KEYS.indexOf(e.key) < 0 || e.altKey || e.ctrlKey || e.metaKey) return;
+    var t = e.target && e.target.closest ? e.target : null;
+    if (t && t.closest('input, textarea, select, [contenteditable]')) return;
+    if (t && e.key === ' ' && t.closest('button')) return;  // Space presses the button
+    userScroll(e);
+  });
+  followBtn.addEventListener('click', function () {
+    setPaused(false);
+    wantPlace = true;
+    relayout();
+  });
 
   function tick() {  // animation loop, only while Live plays
     rafId = 0;
@@ -598,6 +703,7 @@ _MIX_JS = """
     toggleBtn.setAttribute('aria-label', on ? 'Hide track mutes' : 'Show track mutes');
     try { localStorage.setItem(KEY_EXPANDED, on ? '1' : '0'); } catch (e) {}
     fitBody();
+    relayout();  // the tray may now cover the playhead's row (§4.3)
     schedule(0);
   }
 
@@ -761,7 +867,10 @@ _MIX_JS = """
 
   // Buttons act on click, which fires only when the press is released inside the
   // target: a finger sliding off cancels (§4.1).
-  playBtn.addEventListener('click', function () { command('play', null, playBtn); });
+  playBtn.addEventListener('click', function () {
+    setPaused(false);  // Play resumes follow (§4.2)
+    command('play', null, playBtn);
+  });
   stopBtn.addEventListener('click', function () { command('stop', null, stopBtn); });
   homeBtn.addEventListener('click', function () { command('locate', { beat: 0 }, homeBtn); });
   prevBtn.addEventListener('click', function () {
@@ -792,6 +901,7 @@ _MIX_HTML = """<div id="songml-mix" role="region" aria-label="Mixroom transport"
 <button type="button" class="mix-next" disabled>bar &#9654;</button>
 </span>
 <span class="mix-pos">bar &ndash;</span>
+<button type="button" class="mix-follow" aria-label="Follow the playhead" disabled>Follow</button>
 <span class="mix-meta"></span>
 <span class="mix-live"><span class="mix-dot"></span><span class="mix-live-text">Live &hellip;</span></span>
 <span class="mix-msg" role="status"></span>
