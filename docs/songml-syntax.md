@@ -31,6 +31,10 @@ Time: 4/4
 
 **There's no strict list of properties.** Write what makes sense. Tools will recognize common ones (Title, Key, Tempo ) and ignore unknown ones.
 
+A property name starts with a capital letter and may contain letters, digits and hyphens.
+
+`Live-Bar-1: N` (optional) tells `songml-serve --mixroom` which Live bar chart bar 1 falls on, for the playhead (`docs/transport-sheet-sync-design.md` §2). Without it, chart bar *n* is Live bar *n*. A value that isn't a positive whole number turns bar sync off for the chart, with the reason shown in the mix panel. So does a chart with more than one distinct `Time:`.
+
 ---
 
 ## 2. Comments and Notes

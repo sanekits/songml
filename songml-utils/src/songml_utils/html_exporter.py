@@ -6,6 +6,7 @@ __all__ = ["to_html_string"]
 
 import html as _html
 import json as _json
+import re as _re
 from typing import NamedTuple
 
 from .ast import Bar, Document, Property, Section
@@ -18,6 +19,71 @@ class RowSegment(NamedTuple):
     bars: list[Bar]
     color: str
     show_label: bool  # False for a non-first chunk of a section wrapped across rows
+
+
+class SyncInfo(NamedTuple):
+    """The chart's side of transport-sheet sync (docs/transport-sheet-sync-design.md §2).
+
+    ``off`` is the reason sync can't work for this chart, or None. When it's set,
+    ``bar_len`` is None and no bar gets a ``data-beat``.
+    """
+
+    meter: tuple[int, int] | None
+    lb1: int | None  # Live bar on which chart bar 1 falls
+    bar_len: float | None  # quarter notes per bar
+    tempo: float | None  # the chart's Tempo:, for the "tempo differs" hint only
+    off: str | None
+
+
+_TIME_RE = _re.compile(r"^(\d+)/(\d+)$")
+_LB1_RE = _re.compile(r"^[1-9][0-9]*$")
+
+
+def sync_info(doc: Document) -> SyncInfo:
+    """Work out the bar <-> Live beat map's inputs, or why sync is off for this chart."""
+    times = list(dict.fromkeys(v.strip() for v in _props(doc, "Time"))) or ["4/4"]
+    m = _TIME_RE.match(times[0])
+    meter = (int(m.group(1)), int(m.group(2))) if m else None
+    tempo_text = _prop(doc, "Tempo", "")
+    try:
+        tempo: float | None = float(tempo_text)
+    except ValueError:
+        tempo = None
+
+    off: str | None = None
+    lb1: int | None = None
+    lb1_values = list(dict.fromkeys(v.strip() for v in _props(doc, "Live-Bar-1")))
+    if len(times) > 1:
+        off = "chart changes meter: bar sync off"
+    elif meter is None:
+        off = f'Time: "{times[0]}" is not a meter: bar sync off'
+    elif len(lb1_values) > 1:
+        shown = ", ".join(f'"{v}"' for v in lb1_values)
+        off = f"Live-Bar-1: set more than once ({shown}): bar sync off"
+    elif lb1_values and not _LB1_RE.match(lb1_values[0]):
+        off = f'Live-Bar-1: "{lb1_values[0]}" is not a bar number: bar sync off'
+    else:
+        lb1 = int(lb1_values[0]) if lb1_values else 1
+    bar_len = meter[0] * 4 / meter[1] if off is None and meter is not None else None
+    return SyncInfo(meter, lb1, bar_len, tempo, off)
+
+
+def bar_beat(bar_number: int, sync: SyncInfo) -> float:
+    """Live beat (quarter notes from 0) where chart bar ``bar_number`` starts."""
+    if sync.bar_len is None or sync.lb1 is None:
+        raise ValueError(f"bar sync is off: {sync.off}")
+    return (bar_number + sync.lb1 - 2) * sync.bar_len
+
+
+def _sync_json(sync: SyncInfo) -> str:
+    blob = {
+        "meter": list(sync.meter) if sync.meter else None,
+        "lb1": sync.lb1,
+        "tempo": sync.tempo,
+        "off": sync.off,
+    }
+    # Inside <script>: keep a "</script>" in a chart value from closing the element.
+    return _json.dumps(blob).replace("</", "<\\/")
 
 
 SECTION_COLORS = [
@@ -322,6 +388,10 @@ _MIX_CSS = """
 .mix-group{font-size:10px;font-weight:700;text-transform:uppercase;letter-spacing:.05em;
   margin-right:6px;padding:1px 4px;border:1px solid currentColor;border-radius:3px;text-decoration:none}
 .mix-empty{color:#9aa0a6}
+#songml-playhead{position:absolute;z-index:800;pointer-events:none;border-radius:3px}
+#songml-playhead[hidden]{display:none}
+#songml-playhead.playing{background:rgba(255,109,0,.25)}
+#songml-playhead.stopped{border:3px solid #ff6d00}
 """
 
 _MIX_JS = """
@@ -373,7 +443,145 @@ _MIX_JS = """
   }
 
   function showMsg() {
-    msgEl.textContent = Date.now() < flashUntil ? flashMsg : statusMsg;
+    msgEl.textContent = Date.now() < flashUntil ? flashMsg : (statusMsg || syncMsg);
+  }
+
+  // -- Transport-sheet sync, slice T1: bar map and playhead ----------------------------
+  // Design: docs/transport-sheet-sync-design.md §2, §3. The bar -> beat map is computed
+  // server-side (data-beat on each .bar-num cell); the page only looks numbers up.
+  var SYNC = JSON.parse(document.getElementById('songml-sync').textContent);
+  var chartBars = Array.prototype.map.call(
+    document.querySelectorAll('.bar-num[data-beat]'), function (el) {
+      return { bar: Number(el.dataset.bar), beat: Number(el.dataset.beat),
+               section: el.dataset.section, el: el, strip: el.closest('.strip') };
+    });
+  chartBars.sort(function (a, b) { return a.beat - b.beat; });
+  var chartBarLen = SYNC.meter ? SYNC.meter[0] * 4 / SYNC.meter[1] : null;
+  var box = document.createElement('div');
+  box.id = 'songml-playhead';
+  box.hidden = true;
+  document.body.appendChild(box);
+
+  var anchor = null;     // last state accepted for the playhead: {beat, t0, playing, tempo, jump}
+  var shown = null;      // chartBars index the box is on, or null when no box
+  var shownMode = '';    // 'playing' | 'stopped'
+  var cmdGen = 0;        // bumped at each command's start and end (poll-during-busy rule)
+  var syncMsg = '';      // why sync is off, or the tempo hint; '' when fine
+  var rafId = 0;
+
+  function editOpen() { return !!document.getElementById('songml-edit-overlay'); }
+
+  function syncReason(s) {  // '' when bar sync works against state s (Live reachable)
+    if (SYNC.off) return SYNC.off;
+    var sig = s.signature || [];
+    if (sig[0] !== SYNC.meter[0] || sig[1] !== SYNC.meter[1]) {
+      return 'chart is ' + SYNC.meter.join('/') + ', Live is ' +
+        (sig[0] && sig[1] ? sig.join('/') : '?') + ': bar sync off';
+    }
+    return '';
+  }
+
+  function estimate(now) {  // dead reckoning from the anchor, capped at 1 s past it
+    if (!anchor.playing) return anchor.beat;
+    var dt = Math.min(Math.max(now - anchor.t0, 0), 1000);
+    return anchor.beat + dt * anchor.tempo / 60000;
+  }
+
+  function adopt(s, arrived) {  // re-anchor the playhead on a state read back from Live
+    if (!s || s.live !== 'ok' || s.beat === null || s.tempo === null ||
+        s.transport_age_ms === null || s.playing === null) {
+      anchor = null;
+      return;
+    }
+    var playing = s.playing === true;
+    var jump = !anchor || !playing || !anchor.playing ||
+      Math.abs(estimate(arrived) - s.beat) > 1;
+    anchor = { beat: s.beat, t0: arrived - s.transport_age_ms, playing: playing,
+               tempo: s.tempo, jump: jump };
+  }
+
+  function barIndex(beat) {  // -1 before the chart, chartBars.length past its end
+    var n = chartBars.length;
+    if (!n || beat < chartBars[0].beat - 1e-6) return -1;
+    if (beat >= chartBars[n - 1].beat + chartBarLen - 1e-6) return n;
+    var lo = 0, hi = n - 1;
+    while (lo < hi) {  // last bar starting at or before beat
+      var mid = (lo + hi + 1) >> 1;
+      if (chartBars[mid].beat <= beat + 1e-6) lo = mid; else hi = mid - 1;
+    }
+    return lo;
+  }
+
+  function syncText(beat, idx) {  // the readout, Live's view then the chart's
+    var liveBar = Math.floor(beat / chartBarLen + 1e-6) + 1;
+    var inBar = (beat - (liveBar - 1) * chartBarLen) * SYNC.meter[1] / 4;
+    var text = (SYNC.lb1 !== 1 ? 'Live ' : 'bar ') + liveBar + ' . ' +
+      (Math.floor(inBar + 1e-6) + 1);
+    if (idx < 0) return text + ' (before chart)';
+    if (idx >= chartBars.length) return text + ' (past end)';
+    var b = chartBars[idx];
+    return text + (SYNC.lb1 !== 1 ? ' \\u00b7 chart ' + b.bar : '') + ' \\u00b7 ' + b.section;
+  }
+
+  function placeBox(idx, mode) {
+    var cell = chartBars[idx].el.getBoundingClientRect();
+    var strip = chartBars[idx].strip.getBoundingClientRect();
+    box.style.left = (cell.left + window.scrollX) + 'px';
+    box.style.width = cell.width + 'px';
+    box.style.top = (strip.top + window.scrollY) + 'px';
+    box.style.height = strip.height + 'px';
+    box.className = mode;
+    box.hidden = false;
+  }
+
+  function drawPlayhead() {
+    var s = state, now = performance.now();
+    var up = !!s && s.live === 'ok';
+    var reason = up ? syncReason(s) : '';
+    var hint = '';
+    if (up && !reason && SYNC.tempo !== null && s.tempo !== null &&
+        Math.abs(SYNC.tempo - s.tempo) > 0.5) hint = 'tempo differs from chart';
+    if ((reason || hint) !== syncMsg) { syncMsg = reason || hint; showMsg(); }
+    // While playing, an anchor older than 1.5 s is stale: no box until the next one.
+    var live = up && !reason && !editOpen() && anchor !== null &&
+      !(anchor.playing && now - anchor.t0 > 1500);
+    if (!live) {
+      box.hidden = true;
+      shown = null;
+      return;
+    }
+    var est = estimate(now), idx = barIndex(est);
+    var mode = anchor.playing ? 'playing' : 'stopped';
+    // Don't flick back a bar at a bar line: only an anchor more than 1/4 beat before
+    // the shown bar's start (or a jump) moves the highlight back.
+    if (mode === 'playing' && shownMode === 'playing' && !anchor.jump && shown !== null &&
+        idx === shown - 1 && est >= chartBars[shown].beat - 0.25) idx = shown;
+    var text = syncText(est, idx);
+    if (posEl.textContent !== text) posEl.textContent = text;
+    if (idx < 0 || idx >= chartBars.length) {
+      box.hidden = true;
+      shown = null;
+      return;
+    }
+    if (idx !== shown || mode !== shownMode || box.hidden) placeBox(idx, mode);
+    shown = idx;
+    shownMode = mode;
+  }
+
+  function tick() {  // animation loop, only while Live plays
+    rafId = 0;
+    drawPlayhead();
+    if (anchor && anchor.playing) rafId = requestAnimationFrame(tick);
+  }
+
+  function syncUpdated() {  // after each state change
+    drawPlayhead();
+    if (anchor && anchor.playing && !rafId) rafId = requestAnimationFrame(tick);
+  }
+
+  function relayout() {  // bar cells moved: re-place the box
+    shown = null;
+    drawPlayhead();
   }
 
   function flash(text) {
@@ -439,6 +647,7 @@ _MIX_JS = """
       [playBtn, stopBtn, homeBtn, prevBtn, nextBtn].forEach(function (b) { b.disabled = true; });
       Array.prototype.forEach.call(grid.querySelectorAll('.mix-tile'),
                                    function (b) { b.disabled = true; });
+      syncUpdated();
       return;
     }
     posEl.textContent = posText(s);
@@ -464,6 +673,7 @@ _MIX_JS = """
       b.setAttribute('aria-pressed', t && t.mute ? 'true' : 'false');
       b.disabled = busy || !up;
     });
+    syncUpdated();
   }
 
   function schedule(delay) {
@@ -474,30 +684,44 @@ _MIX_JS = """
 
   async function poll() {
     if (polling) return;
+    if (editOpen()) {  // the editor covers the chart: nothing to show (§3.3)
+      syncUpdated();   // hides the box
+      schedule(1000);
+      return;
+    }
     polling = true;
+    // A poll that overlaps a command may catch the Play burst's position flick
+    // (transport design §1): the panel shows it, the playhead doesn't (§3.1).
+    var gen = cmdGen, startedBusy = busy;
     try {
       var resp = await fetch('/api/mix/state?token=' + encodeURIComponent(WRITE_TOKEN),
                              { cache: 'no-store' });
       var data = await resp.json();
+      var arrived = performance.now();
       if (resp.ok && data.ok) {
         state = data.state;
+        if (!startedBusy && gen === cmdGen) adopt(state, arrived);
       } else {
         state = null;
+        anchor = null;
         statusMsg = 'Mix state failed: ' + (data.error || ('HTTP ' + resp.status));
       }
     } catch (e) {
       state = null;
+      anchor = null;
       statusMsg = 'songml-serve not answering';
     } finally {
       polling = false;
     }
     render();
-    schedule(expanded ? 250 : 1000);
+    // 4 Hz while the tray is open or Live plays (the playhead needs it), else 1 Hz.
+    schedule(expanded || (state && state.playing === true) ? 250 : 1000);
   }
 
   async function command(name, body, btn) {
     if (busy) return;
     busy = true;
+    cmdGen++;
     if (btn) btn.classList.add('busy');
     render();
     var payload = Object.assign({ token: WRITE_TOKEN }, body || {});
@@ -508,15 +732,20 @@ _MIX_JS = """
         body: JSON.stringify(payload)
       });
       var data = await resp.json();
-      if (data.state) state = data.state;  // the re-read state, whatever the outcome
+      if (data.state) {  // the re-read state, whatever the outcome
+        state = data.state;
+        adopt(state, performance.now());
+      }
       if (!data.ok) flash(data.error || ('HTTP ' + resp.status));
     } catch (e) {
       flash(name + ' failed: ' + e);
     } finally {
       busy = false;
+      cmdGen++;
       if (btn) btn.classList.remove('busy');
     }
     render();
+    schedule(0);  // pick up the 4 Hz rate at once after Play
   }
 
   function locateBar(bar) {  // bar is a 1-based Live bar
@@ -546,7 +775,7 @@ _MIX_JS = """
   document.addEventListener('visibilitychange', function () {
     if (document.hidden) clearTimeout(pollTimer); else schedule(0);
   });
-  window.addEventListener('resize', fitBody);
+  window.addEventListener('resize', function () { fitBody(); relayout(); });
 
   setExpanded(expanded);
   render();
@@ -631,7 +860,11 @@ def to_html_string(
     if open_row is not None:
         rows.append(open_row)
 
-    strips = [_render_row(row, cols_per_bar, max_cols, beats_per_bar, tempo) for row in rows]
+    can_edit = bool(editable and write_token and song_path)
+    # The mixroom panel needs the write token too: every /api/mix/* call is gated.
+    show_mix = can_edit and mixroom
+    sync = sync_info(doc) if show_mix else None
+    strips = [_render_row(row, cols_per_bar, max_cols, beats_per_bar, tempo, sync) for row in rows]
 
     meta_parts = [
         p
@@ -654,7 +887,6 @@ def to_html_string(
         if midi_url
         else ""
     )
-    can_edit = bool(editable and write_token and song_path)
     edit_btn = (
         '<button type="button" class="edit-btn" id="songml-edit-btn">\u270e Edit</button>'
         if can_edit
@@ -670,10 +902,13 @@ def to_html_string(
         if can_edit
         else ""
     )
-    # The mixroom panel needs the write token too: every /api/mix/* call is gated.
-    show_mix = can_edit and mixroom
     mix_css = _MIX_CSS if show_mix else ""
-    mix_html = _MIX_HTML if show_mix else ""
+    mix_html = (
+        _MIX_HTML
+        + f'<script type="application/json" id="songml-sync">{_sync_json(sync)}</script>\n'
+        if show_mix and sync is not None
+        else ""
+    )
     mix_script = (
         "<script>\n" + _MIX_JS.replace("__WRITE_TOKEN__", _json.dumps(write_token)) + "\n</script>"
         if show_mix
@@ -704,6 +939,7 @@ def _render_row(
     max_cols: int,
     beats_per_bar: int,
     tempo: str,
+    sync: SyncInfo | None = None,
 ) -> str:
     gs = f"grid-template-columns:repeat({max_cols},1fr)"
     parts: list[str] = []
@@ -735,7 +971,8 @@ def _render_row(
             bcol = offset + i * cols_per_bar + 1
             elapsed = _format_elapsed(bar.number, beats_per_bar, tempo)
             cells.append(
-                f'<div class="bar-num" style="grid-column:{bcol}/span {cols_per_bar}">'
+                f'<div class="bar-num"{_sync_attrs(bar, seg.section, sync)}'
+                f' style="grid-column:{bcol}/span {cols_per_bar}">'
                 f'{bar.number} <span class="bar-elapsed">[{elapsed}]</span></div>'
             )
     parts.append(f'<div class="grid-row" style="{gs}">{"".join(cells)}</div>')
@@ -776,6 +1013,16 @@ def _render_row(
     return f'<div class="strip" style="background:{bg}">{"".join(parts)}</div>\n'
 
 
+def _sync_attrs(bar: Bar, section: Section, sync: SyncInfo | None) -> str:
+    """data-* attributes the playhead reads off a .bar-num cell; '' without the panel."""
+    if sync is None:
+        return ""
+    attrs = f' data-bar="{bar.number}" data-section="{_html.escape(section.name)}"'
+    if sync.off is None:
+        attrs += f' data-beat="{bar_beat(bar.number, sync):.10g}"'
+    return attrs
+
+
 def _row_background(segments: list[RowSegment], cols_per_bar: int, max_cols: int) -> str:
     """Build a hard-edged left-to-right gradient: one color band per segment,
     plus a trailing gray band for any unused space at the end of the row."""
@@ -808,6 +1055,11 @@ def _format_elapsed(bar_number: int, beats_per_bar: int, tempo: str) -> str:
     total_seconds = round(seconds)
     minutes, secs = divmod(total_seconds, 60)
     return f"{minutes}:{secs:02d}"
+
+
+def _props(doc: Document, name: str) -> list[str]:
+    """Every value the chart gives property ``name``, in order."""
+    return [item.value for item in doc.items if isinstance(item, Property) and item.name == name]
 
 
 def _prop(doc: Document, name: str, default: str) -> str:
