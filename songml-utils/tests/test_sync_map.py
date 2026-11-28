@@ -150,6 +150,15 @@ def test_no_sync_markup_without_the_panel(kw: dict) -> None:
     assert "data-bar" not in page
     assert "songml-sync" not in page
     assert "songml-playhead" not in page
+    assert "mix-follow" not in page
+
+
+def test_follow_button_starts_disabled() -> None:
+    # T2 (design §4.2): Follow lights up only once a user scroll pauses follow.
+    page = _page(_chart())
+    assert re.search(
+        r'<button type="button" class="mix-follow"[^>]* disabled>Follow</button>', page
+    )
 
 
 def test_page_without_panel_is_unchanged_by_sync() -> None:
