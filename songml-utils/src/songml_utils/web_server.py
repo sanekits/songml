@@ -87,7 +87,8 @@ _INDEX_JS = """
       var name = window.prompt('Rename ' + rel + ' to:', old);
       if (name === null || !name.trim() || name.trim() === old) return;
       var data = await post('/api/rename', { path: rel, new_name: name });
-      if (data) window.location.href = songUrl(data.path);
+      // Rename is library maintenance: stay here, as Delete does (#21).
+      if (data) window.location.reload();
     });
   });
 
@@ -173,6 +174,11 @@ class _Handler(BaseHTTPRequestHandler):
                     f' <button type="button" class="fm-delete" data-path="{data}">Delete</button>'
                 )
             items.append(f"<li>{link}</li>")
+        # Where the files live on disk, for maintenance (#21): the runtime root, never
+        # a hardcoded path, so it stays true if --root moves.
+        root_line = (
+            f'<p class="fm-root">Files: <code>{_html.escape(str(root.resolve()))}</code></p>'
+        )
         new_btn = (
             '<p><button type="button" id="fm-new">+ New song</button>'
             ' <span id="fm-msg" role="status"></span></p>'
@@ -191,7 +197,7 @@ class _Handler(BaseHTTPRequestHandler):
             f'<meta name="viewport" content="width=device-width,initial-scale=1">'
             f"<title>SongML Library</title>"
             f"<style>{_INDEX_CSS}</style></head>"
-            f"<body><div class='song'><h1>SongML Library</h1>{new_btn}"
+            f"<body><div class='song'><h1>SongML Library</h1>{root_line}{new_btn}"
             f"<ul>{''.join(items)}</ul></div>{script}</body></html>"
         )
         self._send(200, "text/html; charset=utf-8", body.encode())

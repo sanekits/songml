@@ -1,6 +1,7 @@
 """Tests for web_server module."""
 
 import errno
+import html as _html
 import json
 import os
 import signal
@@ -9,6 +10,7 @@ import time
 from io import BytesIO
 from unittest.mock import Mock, patch
 
+from songml_utils import web_server
 from songml_utils.web_server import _force_free_port, _make_handler, _pids_listening_on_port, main
 
 _MINIMAL_SONGML = """\
@@ -611,6 +613,26 @@ class TestFileManagement:
         assert 'id="fm-new"' in managed
         assert 'class="fm-rename" data-path="a.songml"' in managed
         assert 'class="fm-delete" data-path="a.songml"' in managed
+
+    def test_index_shows_served_root(self, tmp_path):
+        # #21: the library page names the real runtime root, with or without editing.
+        root = tmp_path / "Sheets & <co>"
+        root.mkdir()
+        expected = f"<code>{_html.escape(str(root.resolve()))}</code>"
+        for token in (None, "secret"):
+            handler_cls = _make_handler(root, bars_per_row=8, write_token=token)
+            _, body = _make_request(handler_cls, "GET", "/")
+            assert 'class="fm-root"' in body and expected in body, token
+
+    def test_rename_stays_on_library_create_opens_song(self, tmp_path):
+        # #21 overrides #13: rename reloads the library (like delete); create still
+        # opens the new song in the editor.
+        js = web_server._INDEX_JS
+        rename = js[js.index(".fm-rename") : js.index(".fm-delete")]
+        assert "window.location.reload()" in rename
+        assert "songUrl" not in rename and "location.href" not in rename
+        create = js[js.index("fm-new") : js.index(".fm-rename")]
+        assert "window.location.href = songUrl(data.path) + '#edit'" in create
 
     def test_index_escapes_file_names(self, tmp_path):
         (tmp_path / "a&b <x>.songml").write_text(_MINIMAL_SONGML, encoding="utf-8")
