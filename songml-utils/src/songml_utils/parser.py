@@ -33,6 +33,10 @@ SECTION_HEADER_RE: Final = re.compile(
 )
 KNOWN_SECTION_MODIFIERS: Final[set[str]] = {"same-row"}
 
+# Property line: "Name: value". Names start with a capital and may carry digits
+# and hyphens after it (e.g. "Live-Bar-1", read by songml-serve's bar sync).
+PROPERTY_RE: Final = re.compile(r"^([A-Z][A-Za-z0-9-]*)\s*:\s*(.+)$")
+
 
 def is_comment_line(line: str) -> bool:
     """Check if a line is a full-line comment ('#' or '//' as its first non-space chars).
@@ -110,7 +114,7 @@ def parse_songml(content: str) -> Document:
             just_completed = None
 
         # Try to parse as property
-        prop_match = re.match(r"^([A-Z][A-Za-z]*)\s*:\s*(.+)$", line.strip())
+        prop_match = PROPERTY_RE.match(line.strip())
         if prop_match:
             # Properties terminate sections
             if current_section:
@@ -282,7 +286,7 @@ def _parse_section_content(
             continue
 
         # Property line terminates section
-        if re.match(r"^([A-Z][A-Za-z]*)\s*:\s*(.+)$", line.strip()):
+        if PROPERTY_RE.match(line.strip()):
             break
 
         # New section header terminates current section
