@@ -624,6 +624,21 @@ class TestFileManagement:
             _, body = _make_request(handler_cls, "GET", "/")
             assert 'class="fm-root"' in body and expected in body, token
 
+    def test_index_shows_display_root_when_set(self, tmp_path):
+        # Les opens the sheets on Windows, not at the service's private mount: the
+        # page shows --display-root verbatim (escaped) instead of the runtime root.
+        shown = "C:\\Users\\lesma\\Dropbox\\AbletonLive\\Sheets & <x>"
+        handler_cls = _make_handler(tmp_path, bars_per_row=8, display_root=shown)
+        _, body = _make_request(handler_cls, "GET", "/")
+        assert f'<p class="fm-root">Files: <code>{_html.escape(shown)}</code></p>' in body
+        assert str(tmp_path.resolve()) not in body
+
+    def test_main_rejects_empty_display_root(self, tmp_path, capsys):
+        argv = ["songml-serve", "--root", str(tmp_path), "--display-root", " "]
+        with patch("sys.argv", argv):
+            assert main() == 1
+        assert "--display-root is empty" in capsys.readouterr().err
+
     def test_rename_stays_on_library_create_opens_song(self, tmp_path):
         # #21 overrides #13: rename reloads the library (like delete); create still
         # opens the new song in the editor.

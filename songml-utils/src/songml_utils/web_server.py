@@ -116,6 +116,7 @@ _MIX_COMMANDS = ("play", "stop", "locate", "mute")
 
 class _Handler(BaseHTTPRequestHandler):
     root: Path
+    display_root: str | None
     bars_per_row: int
     write_token: str | None = None
     mix: MixLayer | None = None
@@ -174,11 +175,11 @@ class _Handler(BaseHTTPRequestHandler):
                     f' <button type="button" class="fm-delete" data-path="{data}">Delete</button>'
                 )
             items.append(f"<li>{link}</li>")
-        # Where the files live on disk, for maintenance (#21): the runtime root, never
-        # a hardcoded path, so it stays true if --root moves.
-        root_line = (
-            f'<p class="fm-root">Files: <code>{_html.escape(str(root.resolve()))}</code></p>'
-        )
+        # Where the files live, for maintenance (#21): the path the user can open
+        # (--display-root, e.g. the Windows folder behind a WSL mount) or else the
+        # runtime root itself. Never hardcoded, so it stays true if --root moves.
+        shown_root = self.__class__.display_root or str(root.resolve())
+        root_line = f'<p class="fm-root">Files: <code>{_html.escape(shown_root)}</code></p>'
         new_btn = (
             '<p><button type="button" id="fm-new">+ New song</button>'
             ' <span id="fm-msg" role="status"></span></p>'
@@ -585,11 +586,13 @@ def _make_handler(
     bars_per_row: int,
     write_token: str | None = None,
     mix: MixLayer | None = None,
+    display_root: str | None = None,
 ) -> type[_Handler]:
     class Handler(_Handler):
         pass
 
     Handler.root = root
+    Handler.display_root = display_root
     Handler.bars_per_row = bars_per_row
     Handler.write_token = write_token
     Handler.mix = mix
@@ -699,6 +702,15 @@ def main() -> int:
         description="Serve SongML files as chord charts over HTTP (LAN)"
     )
     parser.add_argument("--root", default=".", help="Directory of .songml files (default: .)")
+    parser.add_argument(
+        "--display-root",
+        metavar="PATH",
+        help=(
+            "Path shown on the library page for where the files live, when the user "
+            "opens them somewhere other than --root (e.g. the Windows folder behind a "
+            "WSL mount). Display only (default: the resolved --root)"
+        ),
+    )
     parser.add_argument("--port", type=int, default=8000, help="Port to listen on (default: 8000)")
     parser.add_argument(
         "--bars-per-row", type=int, default=8, metavar="N", help="Bars per display row (default: 8)"
@@ -743,7 +755,10 @@ def main() -> int:
         )
         return 1
     mix = MixLayer() if args.mixroom else None
-    handler = _make_handler(root, args.bars_per_row, write_token, mix)
+    if args.display_root is not None and not args.display_root.strip():
+        print("Error: --display-root is empty", file=sys.stderr)
+        return 1
+    handler = _make_handler(root, args.bars_per_row, write_token, mix, args.display_root)
     try:
         server = ThreadingHTTPServer(("0.0.0.0", args.port), handler)
     except OSError as e:
