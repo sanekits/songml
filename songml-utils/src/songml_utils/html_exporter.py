@@ -828,7 +828,7 @@ _MIX_JS = """
     braceBtn.classList.toggle('lit', on);
     braceBtn.setAttribute('aria-pressed', on ? 'true' : 'false');
     markPending(-1, -1);
-    if (on) flash('drag across the bars to loop (Set loop again to cancel)', 6000);
+    if (on) flash('drag across the bars to loop (Set loop or L again to cancel)', 6000);
   }
 
   function markPending(lo, hi) {
@@ -1435,12 +1435,13 @@ _MIX_JS = """
   // Spacebar toggles Play/Stop, as in Live (#28), through the buttons' own handlers: same
   // busy outline, same re-read, same flash when Live doesn't confirm. It never scrolls the
   // page. Typing keeps its spaces: with the edit overlay open, or focus in a field.
-  function spaceIsTransport(e) {
-    if (e.key !== ' ' || e.altKey || e.ctrlKey || e.metaKey || e.isComposing) return false;
+  function panelKey(e, key) {  // a bare key press meant for the panel, not for typing
+    if (e.key !== key || e.altKey || e.ctrlKey || e.metaKey || e.isComposing) return false;
     if (editOpen()) return false;
     var t = e.target && e.target.nodeType === 1 ? e.target : null;
     return !(t && (t.isContentEditable || t.closest('input, textarea, select')));
   }
+  function spaceIsTransport(e) { return panelKey(e, ' '); }
   function onSpace() {
     if (busy) return;  // a command is in flight: its busy outline is showing
     var s = state, up = !!s && s.live === 'ok';
@@ -1459,6 +1460,14 @@ _MIX_JS = """
   }, true);
   window.addEventListener('keyup', function (e) {
     if (spaceIsTransport(e)) e.preventDefault();
+  }, true);
+  // L arms or disarms the brace drag, as tapping Set loop does (#37): the button's own
+  // click, so a disabled button ignores L too. Same typing guards as Space; l or L.
+  window.addEventListener('keydown', function (e) {
+    if (!panelKey(e, 'l') && !panelKey(e, 'L')) return;
+    e.preventDefault();
+    if (e.repeat) return;  // a held L doesn't strobe arm/disarm
+    braceBtn.click();
   }, true);
   homeBtn.addEventListener('click', function () { panelLocate(0, homeBtn); });
   prevBtn.addEventListener('click', function () {
