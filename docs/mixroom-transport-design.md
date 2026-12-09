@@ -122,7 +122,14 @@ replaced by "the mix layer". Les's "generally sounds good" covers them.
   tick (about 100 ms). A locate sent with `continue_playing` can land
   before the transport runs, and Live drops it like a stopped locate, so
   Play re-sends the locate until Live reads back playing at the target
-  (6 tries, 50 ms apart). Meanwhile Live plays about one tick from the
+  (6 tries, 50 ms apart). One such read is not enough (songml#39, field
+  report 2026-12-08): while the transport is still starting, Live reads
+  the dropped locate back as the position and then plays from its own
+  start point. That was the insert marker, bar 85, which Les had last
+  clicked in Live itself. So a try confirms only when a second read, 50 ms
+  later, shows the position moving on from the target. AbletonOSC exposes
+  no insert-marker property (`song.py` `properties_rw` on the rig), so the
+  panel can't move the marker to match a chart tap. Meanwhile Live plays about one tick from the
   last stop position: at the rig that was a loud burst, not a few
   milliseconds. AbletonOSC can't reach the master track, so Play mutes
   every unmuted track in `song.tracks` before `continue_playing`, holds
@@ -374,7 +381,7 @@ response carries the resulting state:
 
 | endpoint | what it sends | guard (refusal → HTTP 409 with reason) | re-read before reply |
 |---|---|---|---|
-| `POST /api/mix/play` | **play-then-locate** (M0 row 3, §1): reads the stopped `current_song_time` (the position the panel shows), mutes every unmuted track, then `continue_playing` + `set/current_song_time <that position>`, re-sending the locate until confirmed (§1), then restores exactly those mutes | refused if a fresh `is_playing` read is true: **never retrigger while playing** (Les's rule, 2026-10-31) | `is_playing`, and `current_song_time` within the beats Live can have played since the burst (+¼ beat) of the target |
+| `POST /api/mix/play` | **play-then-locate** (M0 row 3, §1): reads the stopped `current_song_time` (the position the panel shows), mutes every unmuted track, then `continue_playing` + `set/current_song_time <that position>`, re-sending the locate until confirmed (§1), then restores exactly those mutes | refused if a fresh `is_playing` read is true: **never retrigger while playing** (Les's rule, 2026-10-31) | `is_playing`, and two `current_song_time` reads 50 ms apart, both within the beats Live can have played since the burst (+¼ beat) of the target, the second later than the first (#39) |
 | `POST /api/mix/stop` | `stop_playing` | refused if already stopped, so the API never issues Live's second-stop "return to start" by accident | `is_playing`, `current_song_time` |
 | `POST /api/mix/locate {beat}` | `set/current_song_time beat` | refused while playing (position is set while stopped); `beat ≥ 0` | `current_song_time` |
 | `POST /api/mix/mute {index, name, mute}` | `track/set/mute index 0/1` | refused if the track at `index` no longer has `name` (the page is stale after a set change) | that track's `mute` |
