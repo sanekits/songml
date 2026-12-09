@@ -44,6 +44,9 @@ class FakeTrack:
     is_grouped: bool = False
     is_foldable: bool = False
     color: int = 0x808080
+    # The parent group track's index, or None at the top level (Live's track.group_track,
+    # which AbletonOSC sends as the index, or nil).
+    group_track: int | None = None
 
 
 @dataclass
@@ -275,21 +278,33 @@ class FakeAbletonOSC:
                 )
 
 
+def default_song() -> FakeSong:
+    """The dev set ``main`` serves: flat tracks, a group, and a group inside a group."""
+    return FakeSong(
+        tracks=[
+            FakeTrack("Drums", color=0xFF5050),
+            FakeTrack("Bass", color=0x50A0FF),
+            FakeTrack("Keys", is_foldable=True, color=0x50FF80),
+            FakeTrack("Keys L", is_grouped=True, color=0x50FF80, group_track=2),
+            FakeTrack("Keys R", is_grouped=True, color=0x50FF80, group_track=2),
+            # A group inside a group (songml#27 design §2.1): Horns > Brass > Tpt, Tbn; Sax
+            # comes after Brass's tracks but belongs to Horns.
+            FakeTrack("Horns", is_foldable=True, color=0xFFC040),
+            FakeTrack("Brass", is_grouped=True, is_foldable=True, color=0xFFC040, group_track=5),
+            FakeTrack("Tpt", is_grouped=True, color=0xFFC040, group_track=6),
+            FakeTrack("Tbn", is_grouped=True, color=0xFFC040, group_track=6),
+            FakeTrack("Sax", is_grouped=True, color=0xFFC040, group_track=5),
+            FakeTrack("Click", mute=True, color=0xFFFFFF),
+        ]
+    )
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="Fake AbletonOSC on loopback, for dev.")
     parser.add_argument("--port", type=int, default=11000)
     parser.add_argument("--reply-port", type=int, default=11001)
     opts = parser.parse_args()
-    song = FakeSong(
-        tracks=[
-            FakeTrack("Drums", color=0xFF5050),
-            FakeTrack("Bass", color=0x50A0FF),
-            FakeTrack("Keys", is_foldable=True, color=0x50FF80),
-            FakeTrack("Keys L", is_grouped=True, color=0x50FF80),
-            FakeTrack("Keys R", is_grouped=True, color=0x50FF80),
-            FakeTrack("Click", mute=True, color=0xFFFFFF),
-        ]
-    )
+    song = default_song()
     fake = FakeAbletonOSC(song, port=opts.port, reply_port=opts.reply_port).start()
     print(f"fake AbletonOSC on {fake.address[0]}:{fake.address[1]}, replies to :{opts.reply_port}")
     with contextlib.suppress(KeyboardInterrupt):

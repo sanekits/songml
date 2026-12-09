@@ -72,7 +72,16 @@ LOOP_LENGTH = "/live/song/get/loop_length"
 LOOP_QUERIES = (LOOP, LOOP_START, LOOP_LENGTH)
 NUM_TRACKS = "/live/song/get/num_tracks"
 TRACK_DATA = "/live/song/get/track_data"
-TRACK_PROPS = ("track.name", "track.mute", "track.is_grouped", "track.is_foldable", "track.color")
+# track.group_track comes back as the parent group's index in song.tracks, or nil at the
+# top level (songml#27 design §2.2): the tree needs it once a group sits inside a group.
+TRACK_PROPS = (
+    "track.name",
+    "track.mute",
+    "track.is_grouped",
+    "track.is_foldable",
+    "track.color",
+    "track.group_track",
+)
 TRACK_MUTE = "/live/track/get/mute"
 TRACK_NAME = "/live/track/get/name"
 
@@ -322,17 +331,25 @@ class MixLayer:
         if len(args) % width:
             self._last_error = f"track_data reply has {len(args)} values, not a multiple of {width}"
             return
-        tracks = []
+        tracks: list[dict[str, Any]] = []
         for i in range(0, len(args), width):
-            name, mute, grouped, foldable, color = args[i : i + width]
+            name, mute, grouped, foldable, color, group = args[i : i + width]
+            index = i // width
+            bad = _bad_group(index, group, bool(grouped), tracks)
+            if bad:
+                # Never build a tree from a bad parent index, and never guess one from
+                # is_grouped (design §2.1): report it and keep the last good list.
+                self._last_error = f"track_data: track {index} ({name}): {bad}"
+                return
             tracks.append(
                 {
-                    "index": i // width,
+                    "index": index,
                     "name": str(name),
                     "mute": bool(mute),
                     "grouped": bool(grouped),
                     "foldable": bool(foldable),
                     "color": int(color),
+                    "group": group,
                 }
             )
         self._set_tracks(tracks, now)
@@ -340,7 +357,9 @@ class MixLayer:
     def _set_tracks(self, tracks: list[dict[str, Any]], now: float) -> None:
         # Everything the panel draws a tile from except mute (rig M2: a color change in
         # Live must redraw the grid, not wait for a page reload).
-        key = tuple((t["name"], t["color"], t["grouped"], t["foldable"]) for t in tracks)
+        key = tuple(
+            (t["name"], t["color"], t["grouped"], t["foldable"], t["group"]) for t in tracks
+        )
         if key != self._tracks_key:
             self._tracks_key = key
             self._tracks_rev += 1
@@ -656,6 +675,27 @@ class MixLayer:
         if len(got) != 2 or got[0] != index or bool(got[1]) != mute:
             return self._unconfirmed(f"track {index} mute reads {got[-1]}")
         return self._result("ok")
+
+
+def _bad_group(
+    index: int, group: OSCArg, grouped: bool, earlier: list[dict[str, Any]]
+) -> str | None:
+    """Why ``group`` can't be track ``index``'s parent, or None if it can.
+
+    A parent is a foldable track earlier in the list, and ``is_grouped`` agrees with
+    whether there is one.
+    """
+    if group is None:
+        return "is_grouped but group_track is nil" if grouped else None
+    if isinstance(group, bool) or not isinstance(group, int):
+        return f"group_track {group!r} is not a track index"
+    if not 0 <= group < index:
+        return f"group_track {group} is not an earlier track"
+    if not earlier[group]["foldable"]:
+        return f"group_track {group} is not a group (not foldable)"
+    if not grouped:
+        return f"group_track {group} but not is_grouped"
+    return None
 
 
 def _is_beat(value: object) -> TypeGuard[int | float]:
