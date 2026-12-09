@@ -493,10 +493,15 @@ def test_panel_has_track_drawer_not_tray() -> None:
 
 def test_drawer_auto_hide_rules_present() -> None:
     page = _page(editable=True, write_token=TOKEN, song_path="song.songml", mixroom=True)
-    assert "var IDLE_MS = 10000" in page
+    # No idle close, in either mode (Les 2026-12-08, #35): the timer machinery is gone.
+    for gone in ("IDLE_MS", "idleTimer", "armIdle"):
+        assert gone not in page
     assert "setDrawer(false);  // Les has set his mutes" in page  # Play closes it
     assert "if (e.key === 'Escape' && drawerOpen) setDrawer(false);" in page
     assert "if (drawerOpen && editOpen()) setDrawer(false);" in page
+    assert "toggleBtn.addEventListener('click', function () { setDrawer(!drawerOpen); });" in page
+    assert "dcloseBtn.addEventListener('click', function () { setDrawer(false); });" in page
+    assert "if (document.hidden) { setDrawer(false);" in page
     # A chart tap that closes the drawer is swallowed before tap-a-bar sees it.
     assert "swallowClick = true;" in page
 
@@ -524,8 +529,7 @@ def test_drawer_has_hide_manage_mode() -> None:
         '<button type="button" class="mix-hide" aria-pressed="false">Hide&hellip;</button>' in page
     )
     assert "'Hiding \\u2014 tap to hide or show'" in page
-    # Manage mode's idle time is 30 s; closing the drawer leaves manage mode.
-    assert "MANAGE_IDLE_MS = 30000" in page
+    # Closing the drawer leaves manage mode.
     assert "if (!on && manage) setManage(false);" in page
     # In manage mode a row tap toggles hide and never mutes.
     assert "if (manage) toggleHidden(node); else onMute(node);" in page

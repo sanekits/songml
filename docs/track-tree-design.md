@@ -36,9 +36,10 @@ The design in one paragraph:
   existing toggle button, in the same place, opens and closes the drawer
   instead of the tray. Nothing else in the bar changes. The drawer
   overlays the chart and doesn't reflow it (§3).
-- **The drawer closes itself** when Les presses Play, taps outside it,
-  or leaves it untouched for 10 s. It also closes from its own × or the
-  toggle. Every page load starts with it closed (§6).
+- **The drawer closes itself** when Les presses Play or taps outside
+  it. It also closes from its own × or the toggle. It never closes
+  because time passed (Les, 2026-12-08, #35). Every page load starts
+  with it closed (§6).
 - **Groups:** a row's chevron expands or collapses it. That state
   belongs to the page and is independent of Live's fold state. Tapping a
   group row mutes the group track itself, which is what Live does.
@@ -431,32 +432,29 @@ The drawer closes on any of these:
    non-control area. A tap on the chart only closes the drawer, as in
    §3.3. A tap on a strip control does that control's job *and* closes
    the drawer.
-3. **10 s with no touch inside the drawer** **[Les: value]**. Any
-   `pointerdown`, scroll or key in the drawer restarts the timer, and so
-   does a command in flight. **Manage mode lengthens it to 30 s**, since
-   reading the whole tree takes longer.
-4. `×`, the toggle again, or `Esc` (desktop).
-5. The edit overlay opening, or the tab going hidden.
+3. `×`, the toggle again, or `Esc` (desktop).
+4. The edit overlay opening, or the tab going hidden.
+
+It **never closes on an idle timer**, in normal mode or manage mode.
 
 On page load it's always closed. `songml.mix.expanded` is retired and
 its key is removed on first load. The drawer's open state isn't
 persisted, because a drawer that reopens on every load is permanently
 in use.
 
-Why a timer here, when the sync design rejected "snap back after idle"
-(its §4.2)? The cost of guessing wrong is different. An idle snap-back
-*moves the chart* while Les may be reading it. An idle drawer close
-moves nothing and *uncovers* chart, and getting the drawer back is one
-tap on a button that never moves. Muting while playing still works: a
-mute is a tap, the drawer stays open during the play, and it closes
-after the last touch.
+**Les's overrule (2026-12-08, #35).** The design as adopted in §10
+also closed the drawer after 10 s with no touch inside it (30 s in
+manage mode), restarted by any touch, scroll or key in the drawer and by
+a command in flight. R1 and R2 shipped that. Les tried it at the piano
+the evening they deployed and overruled it: there is no requirement to
+time the panel out. The timer and its re-arm machinery were removed, not
+left dormant. The adopted rule is the "manual close plus Play" option
+the original §6.2 rejected on the premise that the drawer had to time
+out; that premise is gone. Play still closes the drawer, so a take
+started with Play is uncovered.
 
-I rejected these alternatives:
+I rejected this alternative:
 
-- **Manual close only.** It misses the requirement: a forgotten drawer
-  covers the right-hand bars for the whole take.
-- **Close on Play only.** A drawer opened while playing, or opened and
-  left while stopped, stays up.
 - **Close after every mute.** Les often sets several mutes in a row.
 
 ## 7. Live changes while the drawer is open
@@ -518,7 +516,9 @@ main after #29 lands, since both edit `_MIX_JS`. R0 doesn't touch
 4. **Auto-hide:** close on Play, a tap outside, or 10 s untouched (30 s
    in manage mode) (recommended, §6.2). The other options are manual
    only, or close on Play only. If you pick the timer, the values are
-   yours.
+   yours. *Adopted, then the idle timer was overruled by Les on
+   2026-12-08 (#35): Play, a tap outside and the explicit closes stay;
+   no timer (§6.2).*
 
 Engineering choices that stand unless someone objects: `group_track` in
 the existing `track_data` query, no inference (§2.2); the drawer
