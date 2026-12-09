@@ -1,7 +1,8 @@
 """Minimal OSC 1.0 message codec (stdlib only).
 
 Covers what the mixroom mix layer and its fake AbletonOSC exchange: int32 (``i``),
-float32 (``f``), string (``s``), and the argument-less booleans ``T``/``F``. Bundles,
+float32 (``f``), string (``s``), the argument-less booleans ``T``/``F``, and nil (``N``,
+``None``: AbletonOSC sends a top-level track's ``group_track`` as nil). Bundles,
 blobs and every other type tag are refused with ``OSCError``: an unknown tag means
 the peer is not speaking the protocol this module was built for, and guessing would
 hide that.
@@ -11,7 +12,7 @@ from __future__ import annotations
 
 import struct
 
-type OSCArg = int | float | str | bool
+type OSCArg = int | float | str | bool | None
 type OSCMessage = tuple[str, list[OSCArg]]
 
 
@@ -35,7 +36,9 @@ def encode_message(address: str, args: list[OSCArg] | tuple[OSCArg, ...] = ()) -
     payload = b""
     for arg in args:
         # bool before int: bool is a subclass of int.
-        if isinstance(arg, bool):
+        if arg is None:
+            tags += "N"
+        elif isinstance(arg, bool):
             tags += "T" if arg else "F"
         elif isinstance(arg, int):
             tags += "i"
@@ -95,6 +98,8 @@ def decode_message(data: bytes) -> OSCMessage:
             args.append(True)
         elif tag == "F":
             args.append(False)
+        elif tag == "N":
+            args.append(None)
         else:
             raise OSCError(f"unsupported OSC type tag {tag!r}")
     return address, args

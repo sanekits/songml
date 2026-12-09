@@ -13,7 +13,7 @@ from collections.abc import Callable, Iterator
 
 import pytest
 
-from songml_utils.fake_abletonosc import FakeAbletonOSC, FakeSong, FakeTrack
+from songml_utils.fake_abletonosc import FakeAbletonOSC, FakeSong, FakeTrack, default_song
 from songml_utils.mixroom import (
     TRACK_DATA,
     UNREACHABLE_REASON,
@@ -56,7 +56,7 @@ def song() -> FakeSong:
             FakeTrack("Mic 1", color=16249980),
             FakeTrack("Bite piano", color=1090798),
             FakeTrack("Ballroom Blues", is_foldable=True, color=13408551),
-            FakeTrack("MONITOR", is_grouped=True, color=16777215),
+            FakeTrack("MONITOR", is_grouped=True, color=16777215, group_track=2),
         ],
     )
 
@@ -100,6 +100,14 @@ def test_osc_refuses_unsupported() -> None:
         decode_message(b"/x\x00\x00,b\x00\x00")
 
 
+def test_osc_nil_round_trip() -> None:
+    # AbletonOSC sends a top-level track's group_track as OSC nil (songml#27 §2.2).
+    args = ["Kick", None, 3, None]
+    raw = encode_message("/live/song/get/track_data", args)
+    assert b",sNiN\x00" in raw
+    assert decode_message(raw)[1] == args
+
+
 def test_default_timings_match_design() -> None:
     t = Timings()
     assert (t.transport_interval, t.tracks_interval) == (0.25, 1.0)
@@ -140,6 +148,7 @@ def test_state_reads_transport_and_tracks(rig: Rig) -> None:
     assert [t["name"] for t in st["tracks"]] == ["Mic 1", "Bite piano", "Ballroom Blues", "MONITOR"]
     assert st["tracks"][2]["foldable"] and st["tracks"][3]["grouped"]
     assert st["tracks"][0]["color"] == 16249980
+    assert [t["group"] for t in st["tracks"]] == [None, None, None, 2]
     assert st["tracks_rev"] == 1
 
 
@@ -185,6 +194,92 @@ def test_tracks_rev_bumps_on_set_change(rig: Rig) -> None:
     assert layer.state()["tracks"] == []
 
 
+# -- group ancestry (songml#27 R0) ------------------------------------------------
+
+
+def nested_tracks() -> list[FakeTrack]:
+    """design §2.1's set: Bass sits in Band, after Drums's tracks, not in Drums."""
+    return [
+        FakeTrack("Band", is_foldable=True),
+        FakeTrack("Drums", is_grouped=True, is_foldable=True, group_track=0),
+        FakeTrack("Kick", is_grouped=True, group_track=1),
+        FakeTrack("Snare", is_grouped=True, group_track=1),
+        FakeTrack("Bass", is_grouped=True, group_track=0),
+        FakeTrack("Click"),
+    ]
+
+
+def test_group_in_state_for_nested_set(rig: Rig) -> None:
+    fake, layer = rig
+    with fake.lock:
+        fake.song.tracks[:] = nested_tracks()
+    assert wait_until(lambda: len(layer.state()["tracks"]) == 6)
+    tracks = layer.state()["tracks"]
+    assert [t["group"] for t in tracks] == [None, 0, 1, 1, 0, None]
+    assert all(t["grouped"] == (t["group"] is not None) for t in tracks)
+    assert layer.state()["live_error"] is None
+
+
+def test_tracks_rev_bumps_on_regroup(rig: Rig) -> None:
+    fake, layer = rig
+    with fake.lock:
+        fake.song.tracks[:] = nested_tracks()
+    assert wait_until(lambda: len(layer.state()["tracks"]) == 6)
+    rev = layer.state()["tracks_rev"]
+    with fake.lock:
+        fake.song.tracks[4].group_track = 1  # Bass moves from Band into Drums
+    assert wait_until(lambda: layer.state()["tracks_rev"] == rev + 1)
+    assert layer.state()["tracks"][4]["group"] == 1
+
+
+@pytest.mark.parametrize(
+    ("index", "group", "why"),
+    [
+        (4, 3, "not a group"),  # Snare isn't foldable
+        (1, 2, "not an earlier track"),  # Drums's parent after it
+        (0, 0, "not an earlier track"),  # its own parent
+        (4, 6, "not an earlier track"),  # off the end
+    ],
+)
+def test_bad_group_is_a_track_data_error(rig: Rig, index: int, group: int, why: str) -> None:
+    fake, layer = rig
+    with fake.lock:
+        tracks = nested_tracks()
+        tracks[index].group_track = group
+        tracks[index].is_grouped = True
+        fake.song.tracks[:] = tracks
+    assert wait_until(lambda: layer.state()["live_error"] is not None)
+    st = layer.state()
+    assert st["live_error"].startswith("track_data:") and why in st["live_error"]
+    assert st["tracks"] == [], "no tree from a bad parent index"
+    assert st["tracks_rev"] == 0
+
+
+def test_grouped_without_group_is_a_track_data_error(rig: Rig) -> None:
+    # The §2.1 guess: is_grouped alone never places a track in a group.
+    fake, layer = rig
+    with fake.lock:
+        fake.song.tracks[3].group_track = None
+    assert wait_until(lambda: layer.state()["live_error"] is not None)
+    st = layer.state()
+    assert "is_grouped but group_track is nil" in st["live_error"]
+    assert st["tracks"] == []
+
+
+def test_default_fake_set_has_nested_group() -> None:
+    reply_port = free_udp_port()
+    with (
+        FakeAbletonOSC(default_song(), reply_port=reply_port) as fake,
+        MixLayer(live=fake.address, bind=("127.0.0.1", reply_port), timings=FAST) as layer,
+    ):
+        assert wait_until(lambda: len(layer.state()["tracks"]) == 11)
+        st = layer.state()
+        assert st["live_error"] is None
+        group = {t["name"]: t["group"] for t in st["tracks"]}
+        assert group["Keys L"] == 2 and group["Brass"] == 5
+        assert group["Tpt"] == 6 and group["Sax"] == 5 and group["Click"] is None
+
+
 def test_unreachable_after_silence(rig: Rig) -> None:
     fake, layer = rig
     assert layer.state()["live"] == "ok"
@@ -211,7 +306,7 @@ def test_unreachable_when_nothing_answers() -> None:
 def test_bad_track_data_is_reported_not_parsed(rig: Rig) -> None:
     fake, layer = rig
     layer._on_reply(TRACK_DATA, ["only", True, False])
-    assert "not a multiple of 5" in layer.snapshot()["live_error"]
+    assert "not a multiple of 6" in layer.snapshot()["live_error"]
     assert layer.snapshot()["tracks"] == []
 
 

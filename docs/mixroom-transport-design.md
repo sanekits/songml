@@ -335,8 +335,9 @@ layer:
   `get/tempo`, `get/signature_numerator` and `get/signature_denominator`;
 - **every 1 s** sends `get/num_tracks`, then
   `get/track_data 0 N track.name track.mute track.is_grouped
-  track.is_foldable track.color`, which returns the whole mute array in
-  one reply.
+  track.is_foldable track.color track.group_track`, which returns the
+  whole mute array in one reply. (`track.group_track`, the parent group's
+  index or nil, came with songml#27: `docs/track-tree-design.md` §2.2.)
 
 Each reply updates a per-address slot with a timestamp. The mix layer is
 the only client on 11001 and keeps at most one query per address in
