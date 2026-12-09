@@ -277,9 +277,11 @@ on its own, except as in §5.3.
 read the next section, or back to check something. Snapping back would
 fight him. A user scroll pauses follow, and the strip's `Follow` button
 lights up. User scrolls are detected by `wheel`, `touchmove` and the
-navigation keys (PgUp/PgDn, arrows, Home/End, Space), not by `scroll`
+navigation keys (PgUp/PgDn, arrows, Home/End), not by `scroll`
 events, which the page's own scrolling also fires. A desktop scrollbar
-drag isn't detected. That doesn't matter on the touchscreen.
+drag isn't detected. That doesn't matter on the touchscreen. Space
+is not a navigation key: on a song page with the panel it toggles
+Play/Stop, as in Live, and never scrolls (songml#28).
 
 Follow resumes when any of these happens:
 

@@ -397,3 +397,42 @@ def test_main_mixroom_port_taken_exits_loudly(tmp_path) -> None:
     assert "11001" in str(exc.value.code)
     srv_cls.return_value.server_close.assert_called_once()
     srv_cls.return_value.serve_forever.assert_not_called()
+
+
+# -- spacebar = Play/Stop (#28) ------------------------------------------------------------
+
+
+def test_panel_space_toggles_transport() -> None:
+    page = _page(editable=True, write_token=TOKEN, song_path="song.songml", mixroom=True)
+    # Capture-phase keydown and keyup: no scroll, no second press of a focused button.
+    assert (
+        "window.addEventListener('keydown', function (e) {\n    if (!spaceIsTransport(e))" in page
+    )
+    assert "window.addEventListener('keyup', function (e) {\n    if (spaceIsTransport(e))" in page
+    assert "if (e.repeat) return;" in page  # a held space doesn't strobe
+    # The buttons' own handlers, so busy and unconfirmed feedback are the same.
+    assert "playBtn.addEventListener('click', onPlay);" in page
+    assert "stopBtn.addEventListener('click', onStop);" in page
+    assert "if (up && s.playing === true) onStop();" in page
+    # Typing keeps its spaces.
+    assert "if (editOpen()) return false;" in page
+    assert "t.isContentEditable || t.closest('input, textarea, select')" in page
+
+
+def test_space_is_not_a_scroll_key() -> None:
+    # Space no longer scrolls, so it must not pause follow (sync design §4.2).
+    page = _page(editable=True, write_token=TOKEN, song_path="song.songml", mixroom=True)
+    assert "var NAV_KEYS = ['PageUp', 'PageDown', 'ArrowUp', 'ArrowDown', 'Home', 'End'];" in page
+
+
+@pytest.mark.parametrize(
+    "kw",
+    [
+        {"editable": True, "write_token": TOKEN, "song_path": "song.songml"},
+        {"editable": False, "write_token": None, "song_path": "song.songml", "mixroom": True},
+    ],
+)
+def test_no_space_handler_without_panel(kw: dict) -> None:
+    page = _page(**kw)
+    assert "spaceIsTransport" not in page
+    assert "keydown" not in page
