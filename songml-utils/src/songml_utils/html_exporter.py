@@ -1006,13 +1006,14 @@ _MIX_JS = """
   }
 
   // The footer (§3.2, §5.2): a store problem, and `9 hidden · 1 of them muted` with the
-  // muted part amber, since a hidden muted track is easy to forget. Muted counts leaves.
+  // muted part amber, since a hidden muted track is easy to forget. Muted counts every
+  // hidden node, group tracks too: a hidden muted group silences its whole subtree.
   function drawFoot(mute) {
     var prob = $('mix-dprob'), cnt = $('mix-dcount');
     prob.textContent = storeProblem;
     prob.hidden = !storeProblem;
     var hid = hiddenByHide();
-    var k = hid.filter(function (n) { return !n.t.foldable && mute[n.t.index]; }).length;
+    var k = hid.filter(function (n) { return mute[n.t.index]; }).length;
     cnt.textContent = '';
     if (hid.length) {
       cnt.appendChild(document.createTextNode(hid.length + ' hidden'));
