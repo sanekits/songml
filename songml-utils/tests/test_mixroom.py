@@ -378,6 +378,49 @@ def test_play_relocates_when_live_starts_late(rig: Rig) -> None:
     assert len(sets) >= 3, "the stopped locate, the lost one, and at least one retry"
 
 
+BAR_85 = 84 * 4.0
+
+
+def test_play_starts_at_the_page_position_not_lives_insert_marker(rig: Rig) -> None:
+    """songml#39: Les last clicked bar 85 in Live itself, then tapped bar 9 on the chart.
+
+    While Live's transport is starting it reads the dropped locate back as the position, so
+    one read at the target once confirmed Play while Live went on to play from bar 85.
+    """
+    fake, layer = rig
+    fake.click_arrangement(BAR_85)
+    assert layer.locate(32).ok  # the chart tap: the page and Live's stopped position agree
+    assert layer.state()["beat"] == 32.0
+    fake.start_latency = 0.08
+    res = layer.play()
+    assert res.ok, res.reason
+    time.sleep(0.15)  # past the start latency: where is Live actually playing?
+    pos = fake.position()
+    assert 32.0 <= pos < 34.0, f"Live is playing from beat {pos:.2f} (bar 85 is {BAR_85})"
+
+
+def test_fake_start_latency_reads_like_a_stopped_locate() -> None:
+    clock = [100.0]
+    fake = FakeAbletonOSC(song(), clock=lambda: clock[0])
+    try:
+        fake.click_arrangement(BAR_85)
+        assert fake.song.insert_marker == BAR_85
+        fake._handle("/live/song/set/current_song_time", [32.0])
+        fake.start_latency = 0.1
+        fake._handle("/live/song/continue_playing", [])
+        assert fake._handle("/live/song/get/is_playing", [])[0][1] == [True]
+        fake._handle("/live/song/set/current_song_time", [32.0])
+        assert fake.position() == 32.0, "reads back like a stopped locate"
+        clock[0] += 0.1
+        assert fake.position() == BAR_85, "then the transport starts at Live's own point"
+        fake._handle("/live/song/stop_playing", [])
+        fake._handle("/live/song/start_playing", [])
+        clock[0] += 0.1
+        assert fake.position() == BAR_85, "start_playing starts at the insert marker"
+    finally:
+        fake.close()
+
+
 def test_play_unconfirmed_when_locate_never_sticks(rig: Rig) -> None:
     fake, layer = rig
     with fake.lock:
@@ -385,7 +428,9 @@ def test_play_unconfirmed_when_locate_never_sticks(rig: Rig) -> None:
     fake.start_latency = 60.0
     assert layer.locate(0).ok
     res = layer.play()
-    assert res.status == "unconfirmed" and "not 0.00" in res.reason
+    # Live says playing and reads the dropped locate back at the target, but its transport
+    # never runs: a read at the target alone is not a confirmation (#39).
+    assert res.status == "unconfirmed" and "isn't moving" in res.reason
 
 
 def test_fake_reproduces_m0_row3() -> None:

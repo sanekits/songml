@@ -23,7 +23,10 @@ Shape:
   ``current_song_time`` reads back but ``start_playing`` starts at the start marker and
   ``continue_playing`` at the last stop. So Play sends ``continue_playing`` and then
   ``set/current_song_time <the stopped position>`` in one burst, and checks Live is
-  playing from that position. One method, no try-A-then-B.
+  playing from that position. One method, no try-A-then-B. One read at the target is
+  not that check (songml#39): while the transport is still starting Live reads a dropped
+  locate back like a stopped one, then plays from its own start point (the insert
+  marker). Play confirms only when a later read shows Live moving on from the target.
 
 Positions are Live beats (quarter notes) throughout. Chart-bar arithmetic belongs to the
 page (design §6), never here.
@@ -95,6 +98,10 @@ PLAY_POSITION_SLACK = 0.25
 # playing at the target, up to this many tries, this many seconds apart.
 PLAY_LOCATE_TRIES = 6
 PLAY_LOCATE_RETRY_S = 0.05
+# A read at the target while Live says playing can still be a dropped locate read back
+# before the transport runs (songml#39: Play started at Live's insert marker, bar 85).
+# Play re-reads after this long and needs the position to have moved on from the target.
+PLAY_CONFIRM_GAP_S = 0.05
 # After Live confirms the position, hold the jump mutes this long so audio Live already
 # rendered from the old position drains before the tracks come back.
 PLAY_UNMUTE_DELAY_S = 0.05
@@ -531,6 +538,11 @@ class MixLayer:
     def _play_then_locate(self, target: float, tempo: float) -> CommandResult:
         self._send("/live/song/continue_playing")
         reason = "Live is still stopped"
+
+        def from_target(pos: float, sent: float) -> bool:
+            reach = tempo / 60.0 * (self.clock() - sent) + PLAY_POSITION_SLACK
+            return target - LOCATE_TOLERANCE <= pos <= target + reach
+
         for attempt in range(PLAY_LOCATE_TRIES):
             if attempt:
                 time.sleep(PLAY_LOCATE_RETRY_S)
@@ -544,10 +556,22 @@ class MixLayer:
                 reason = "Live is still stopped"
                 continue
             pos = float(pos_r[0])
-            reach = tempo / 60.0 * (self.clock() - sent) + PLAY_POSITION_SLACK
-            if target - LOCATE_TOLERANCE <= pos <= target + reach:
+            if not from_target(pos, sent):
+                reason = f"Live is playing from beat {pos:.2f}, not {target:.2f}"
+                continue
+            # Not yet proof (#39): Live may not be running, and still start from its own
+            # start point. Re-read: the transport must have moved on from the target.
+            time.sleep(PLAY_CONFIRM_GAP_S)
+            again = self._query("/live/song/get/current_song_time")
+            if again is None:
+                return self._unconfirmed()
+            later = float(again[0])
+            if later > pos and from_target(later, sent):
                 return self._result("ok")
-            reason = f"Live is playing from beat {pos:.2f}, not {target:.2f}"
+            if later == pos:
+                reason = f"Live reads beat {pos:.2f} but its transport isn't moving"
+            else:
+                reason = f"Live is playing from beat {later:.2f}, not {target:.2f}"
         return self._unconfirmed(reason)
 
     def stop(self) -> CommandResult:

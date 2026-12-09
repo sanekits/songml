@@ -8,9 +8,17 @@ It reproduces the AbletonOSC behaviour the mixroom design depends on, including 
 things the M0 spike found on the real rig (sanekits/songml#14, 2026-11-22):
 
 * **Locate is ignored while stopped.** ``set/current_song_time`` while stopped reads back
-  the new value, but ``start_playing`` starts at the start marker (0) and
+  the new value, but ``start_playing`` starts at the insert marker and
   ``continue_playing`` resumes where Live last stopped. A set while playing moves the
   playhead.
+* **A click in Live's arrangement** (``click_arrangement``, songml#39) moves the insert
+  marker and the stopped position, and Live then starts from there: Les's bar-85 report,
+  where Play started at the green insert marker he had last clicked in Live itself.
+* **The transport starts late** (``start_latency``, rig M2). For that long after
+  ``continue_playing``/``start_playing`` Live reads ``is_playing`` true but its transport
+  isn't running: ``current_song_time`` still reads the stopped value, and a locate is
+  dropped like a stopped one (it reads back, then the transport starts from Live's own
+  start point anyway).
 * **A reply to an unheld 11001 kills the receive loop** (WinError 10054 on Windows).
   Before every reply the fake checks that the reply port is held; if it isn't, the fake
   stops answering for good and records ``dead_reason``.
@@ -62,7 +70,10 @@ class FakeSong:
     stopped_time: float = 0.0
     # Where continue_playing resumes from (the last stop position).
     last_stop: float = 0.0
-    # While playing: position = play_base + elapsed * tempo / 60.
+    # Live's insert marker (the green mark in Arrangement View): where start_playing starts.
+    insert_marker: float = 0.0
+    # While playing: position = play_base + (now - play_t0) * tempo / 60. Until play_t0 the
+    # transport is still starting (start_latency) and the position reads stopped_time.
     play_base: float = 0.0
     play_t0: float = 0.0
     # The arrangement loop brace, in beats. The fake doesn't wrap playback at the brace.
@@ -125,15 +136,26 @@ class FakeAbletonOSC:
     def position(self) -> float:
         with self.lock:
             s = self.song
-            if s.playing:
-                return s.play_base + (self.clock() - s.play_t0) * s.tempo / 60.0
+            now = self.clock()
+            if s.playing and now >= s.play_t0:
+                return s.play_base + (now - s.play_t0) * s.tempo / 60.0
             return s.stopped_time
+
+    def click_arrangement(self, beat: float) -> None:
+        """Les clicks in Live's own Arrangement View while stopped (songml#39).
+
+        Moves the insert marker, the stopped position and the point Live resumes from.
+        """
+        with self.lock:
+            s = self.song
+            assert not s.playing, "click_arrangement models a click while stopped"
+            s.insert_marker = s.stopped_time = s.last_stop = float(beat)
 
     def _play_from(self, beat: float) -> None:
         s = self.song
         s.playing = True
         s.play_base = beat
-        s.play_t0 = self.clock()
+        s.play_t0 = self.clock() + self.start_latency
 
     def _handle(self, address: str, args: list[OSCArg]) -> list[tuple[str, list[OSCArg]]]:
         """Apply one message; return the replies AbletonOSC would send."""
@@ -164,7 +186,7 @@ class FakeAbletonOSC:
             return [(address, song_get[address]())]
         if address == "/live/song/start_playing":
             if not s.playing:
-                self._play_from(0.0)  # the start marker, never the located position
+                self._play_from(s.insert_marker)  # never the located position
             return []
         if address == "/live/song/continue_playing":
             if not s.playing:
@@ -179,8 +201,11 @@ class FakeAbletonOSC:
             return []
         if address == "/live/song/set/current_song_time":
             beat = float(args[0])
-            if s.playing and self.clock() - s.play_t0 < self.start_latency:
-                return []  # rig M2: Live's transport isn't running yet, the locate is lost
+            if s.playing and self.clock() < s.play_t0:
+                # Rig M2: the transport isn't running yet. The locate reads back like a
+                # stopped one and is lost when the transport starts (songml#39).
+                s.stopped_time = beat
+                return []
             if s.playing:
                 s.play_base = beat
                 s.play_t0 = self.clock()
