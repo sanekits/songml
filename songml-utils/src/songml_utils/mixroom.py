@@ -15,8 +15,8 @@ Shape:
   loop (WinError 10054, seen on the rig in M0). ``close`` stops polling, drains the
   in-flight queries, and only then closes.
 * Sync is by polling, only while watched: some ``state()`` call in the last 10 s. Transport
-  at 4 Hz, track list at 1 Hz. At most one query per OSC address is in flight, so a
-  reply's address identifies its query.
+  at 4 Hz, track list and loop brace at 1 Hz. At most one query per OSC address is in
+  flight, so a reply's address identifies its query.
 * Every command reads its guard fresh, sends, then re-reads what it changed and reports
   the read state. A missing re-read is ``unconfirmed``, never assumed.
 * **Play is play-then-locate** (M0 row 3): while Live is stopped, a located
@@ -40,7 +40,7 @@ import time
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any, Literal, TypeGuard
 
 from songml_utils.osc import OSCArg, OSCError, decode_message, encode_message
 
@@ -63,6 +63,13 @@ TRANSPORT_QUERIES = (
     "/live/song/get/signature_numerator",
     "/live/song/get/signature_denominator",
 )
+LOOP = "/live/song/get/loop"
+LOOP_START = "/live/song/get/loop_start"
+LOOP_LENGTH = "/live/song/get/loop_length"
+# The arrangement loop brace (songml#26). Les can move it in Live too, so it's polled, at
+# the track list's 1 Hz: it changes rarely, and a brace/loop command's re-read updates it
+# at once.
+LOOP_QUERIES = (LOOP, LOOP_START, LOOP_LENGTH)
 NUM_TRACKS = "/live/song/get/num_tracks"
 TRACK_DATA = "/live/song/get/track_data"
 TRACK_PROPS = ("track.name", "track.mute", "track.is_grouped", "track.is_foldable", "track.color")
@@ -360,6 +367,8 @@ class MixLayer:
                 next_transport = now + self.t.transport_interval
             if now >= next_tracks:
                 self._fire(NUM_TRACKS)
+                for address in LOOP_QUERIES:
+                    self._fire(address)
                 next_tracks = now + self.t.tracks_interval
             self._wake.wait(max(0.0, min(next_transport, next_tracks) - self.clock()))
             self._wake.clear()
@@ -384,6 +393,9 @@ class MixLayer:
             playing = self._value("/live/song/get/is_playing")
             beat = self._value("/live/song/get/current_song_time")
             tempo = self._value("/live/song/get/tempo")
+            loop_on = self._value(LOOP)
+            loop_start = self._value(LOOP_START)
+            loop_length = self._value(LOOP_LENGTH)
             return {
                 "live": "ok" if reachable else "unreachable",
                 "reason": None if reachable else UNREACHABLE_REASON,
@@ -394,6 +406,11 @@ class MixLayer:
                     self._value("/live/song/get/signature_numerator"),
                     self._value("/live/song/get/signature_denominator"),
                 ],
+                "loop": {
+                    "on": bool(loop_on) if loop_on is not None else None,
+                    "start": float(loop_start) if loop_start is not None else None,
+                    "length": float(loop_length) if loop_length is not None else None,
+                },
                 "transport_age_ms": _ms(transport_age),
                 "tracks": [dict(t) for t in self._tracks],
                 "tracks_rev": self._tracks_rev,
@@ -560,6 +577,56 @@ class MixLayer:
             reason = f"Live is at beat {float(pos[0]):.3f}, not {beat}"
         return self._unconfirmed(reason)
 
+    # -- loop brace (songml#26) ------------------------------------------------------
+    # Live accepts brace and loop changes while playing, so neither is guarded on the
+    # transport. AbletonOSC answers a read in the same ~100 ms tick as the write with the
+    # old value, so both re-read until Live reports what was sent.
+
+    def set_loop(self, on: object) -> CommandResult:
+        """Switch looping on or off. Never moves the brace."""
+        if not isinstance(on, bool):
+            return self._result("refused", f"on must be a boolean, not {on!r}")
+        if self._query(LOOP) is None:
+            return self._unreachable()
+        self._send("/live/song/set/loop", [int(on)])
+        return self._confirm_loop({LOOP: on})
+
+    def brace(self, start: object, length: object) -> CommandResult:
+        """Set the brace to ``length`` beats from beat ``start`` and switch looping on."""
+        if not _is_beat(start):
+            return self._result("refused", f"start must be a number ≥ 0, not {start!r}")
+        if not _is_beat(length) or length == 0:
+            return self._result("refused", f"length must be a number > 0, not {length!r}")
+        if self._query(LOOP) is None:
+            return self._unreachable()
+        self._send("/live/song/set/loop_start", [float(start)])
+        self._send("/live/song/set/loop_length", [float(length)])
+        self._send("/live/song/set/loop", [1])
+        return self._confirm_loop(
+            {LOOP_START: float(start), LOOP_LENGTH: float(length), LOOP: True}
+        )
+
+    def _confirm_loop(self, want: dict[str, bool | float]) -> CommandResult:
+        reason = ""
+        for attempt in range(PLAY_LOCATE_TRIES):
+            if attempt:
+                time.sleep(PLAY_LOCATE_RETRY_S)
+            wrong = []
+            for address, value in want.items():
+                got = self._query(address)
+                if got is None or not got:
+                    return self._unconfirmed()
+                name = address.rsplit("/", 1)[1]
+                if isinstance(value, bool):
+                    if bool(got[0]) != value:
+                        wrong.append(f"{name} is {bool(got[0])}")
+                elif abs(float(got[0]) - value) > LOCATE_TOLERANCE:
+                    wrong.append(f"{name} is {float(got[0]):g}, not {value:g}")
+            if not wrong:
+                return self._result("ok")
+            reason = ", ".join(wrong)
+        return self._unconfirmed(reason)
+
     def mute(self, index: object, name: object, mute: object) -> CommandResult:
         if isinstance(index, bool) or not isinstance(index, int) or index < 0:
             return self._result("refused", f"index must be an integer ≥ 0, not {index!r}")
@@ -589,6 +656,16 @@ class MixLayer:
         if len(got) != 2 or got[0] != index or bool(got[1]) != mute:
             return self._unconfirmed(f"track {index} mute reads {got[-1]}")
         return self._result("ok")
+
+
+def _is_beat(value: object) -> TypeGuard[int | float]:
+    """A finite number ≥ 0 that JSON gave as a number (not a bool)."""
+    return (
+        not isinstance(value, bool)
+        and isinstance(value, int | float)
+        and math.isfinite(value)
+        and value >= 0
+    )
 
 
 def _ms(seconds: float | None) -> int | None:

@@ -461,7 +461,7 @@ layer.
 
 ### 4.4 songml-serve endpoints
 
-`GET /api/mix/state?token=…`, `POST /api/mix/{play,stop,locate,mute}` with
+`GET /api/mix/state?token=…`, `POST /api/mix/{play,stop,locate,mute,loop,brace}` with
 `token` in the JSON body, which is the same shape and the same
 `_check_token` as `/api/save`. Every `/api/mix/*` call is token-gated,
 reads included, because port 8080 is internet-reachable and the state
@@ -472,7 +472,8 @@ As built in M2: a command answers `{ok, status, error, state}`, where
 `state` is always the re-read state, whatever the outcome. The HTTP status
 follows `status`: `ok` 200, `refused` 409, `unconfirmed` 504 ("no
 confirmation from Live"), `unreachable` 502. `GET /api/mix/state` answers
-`{ok: true, state}`. `--mixroom` without `SONGML_WRITE_TOKEN` is a startup
+`{ok: true, state}`. `loop {on}` and `brace {start, length}` (songml#26)
+are in `docs/loop-brace-design.md`. `--mixroom` without `SONGML_WRITE_TOKEN` is a startup
 error, not a server without a panel: the flag asks for something the server
 couldn't deliver. songml-serve turns SIGTERM (systemd's stop) into a clean
 exit, so the mix layer drains in-flight replies before it releases 11001.

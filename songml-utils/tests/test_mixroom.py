@@ -391,6 +391,100 @@ def test_locate_unconfirmed_when_ignored(rig: Rig) -> None:
     assert res.status == "unconfirmed" and "not 8" in res.reason
 
 
+# -- loop brace (songml#26) ----------------------------------------------------------
+
+
+def test_state_reports_loop(rig: Rig) -> None:
+    fake, layer = rig
+    with fake.lock:
+        fake.song.loop, fake.song.loop_start, fake.song.loop_length = True, 32.0, 16.0
+    assert wait_until(lambda: layer.state()["loop"] == {"on": True, "start": 32.0, "length": 16.0})
+
+
+def test_brace_sets_and_enables(rig: Rig) -> None:
+    fake, layer = rig
+    res = layer.brace(32, 16)
+    assert res.ok, res.reason
+    assert res.state["loop"] == {"on": True, "start": 32.0, "length": 16.0}
+    assert (fake.song.loop, fake.song.loop_start, fake.song.loop_length) == (True, 32.0, 16.0)
+
+
+def test_brace_while_playing(rig: Rig) -> None:
+    # Live takes brace changes during playback: no transport guard.
+    fake, layer = rig
+    assert layer.play().ok
+    res = layer.brace(8, 4)
+    assert res.ok, res.reason
+    assert fake.song.playing and fake.song.loop_start == 8.0
+
+
+def test_loop_toggle_keeps_brace(rig: Rig) -> None:
+    fake, layer = rig
+    assert layer.brace(32, 16).ok
+    res = layer.set_loop(False)
+    assert res.ok and res.state["loop"] == {"on": False, "start": 32.0, "length": 16.0}
+    res = layer.set_loop(True)
+    assert res.ok and res.state["loop"] == {"on": True, "start": 32.0, "length": 16.0}
+    sets = [a for a, _ in fake.received if a.startswith("/live/song/set/loop")]
+    assert sets.count("/live/song/set/loop_start") == 1  # only the brace moved it
+
+
+def test_loop_confirms_through_stale_reads(rig: Rig) -> None:
+    # AbletonOSC answers a read in the write's own tick with the old value.
+    fake, layer = rig
+    fake.stale_loop_reads = 2
+    res = layer.brace(16, 8)
+    assert res.ok, res.reason
+    assert res.state["loop"] == {"on": True, "start": 16.0, "length": 8.0}
+    res = layer.set_loop(False)
+    assert res.ok and res.state["loop"]["on"] is False
+
+
+def test_brace_unconfirmed_when_ignored(rig: Rig) -> None:
+    fake, layer = rig
+    fake.ignore = {"/live/song/set/loop_length"}
+    res = layer.brace(16, 8)
+    assert res.status == "unconfirmed" and "loop_length is 16, not 8" in res.reason
+
+
+@pytest.mark.parametrize(
+    ("start", "length", "word"),
+    [
+        (-4, 4, "start"),
+        (float("nan"), 4, "start"),
+        ("0", 4, "start"),
+        (None, 4, "start"),
+        (True, 4, "start"),
+        (0, 0, "length"),
+        (0, -4, "length"),
+        (0, float("inf"), "length"),
+        (0, False, "length"),
+    ],
+)
+def test_brace_refuses_bad_numbers(rig: Rig, start: object, length: object, word: str) -> None:
+    fake, layer = rig
+    res = layer.brace(start, length)
+    assert res.status == "refused" and res.reason.startswith(f"{word} must be")
+    assert fake.received == []
+
+
+@pytest.mark.parametrize("on", [1, 0, "true", None])
+def test_loop_refuses_non_bool(rig: Rig, on: object) -> None:
+    fake, layer = rig
+    res = layer.set_loop(on)
+    assert res.status == "refused" and "boolean" in res.reason
+    assert fake.received == []
+
+
+def test_loop_unreachable(rig: Rig) -> None:
+    fake, layer = rig
+    fake.silent = True
+    assert layer.set_loop(True).status == "unreachable"
+    assert layer.brace(0, 4).status == "unreachable"
+    sent = {a for a, _ in fake.received}
+    assert not any(a.startswith("/live/song/set/") for a in sent)
+
+
 def test_mute_and_unmute(rig: Rig) -> None:
     fake, layer = rig
     assert wait_until(lambda: len(layer.state()["tracks"]) == 4)

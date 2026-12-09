@@ -331,6 +331,8 @@ covers:
   fires only for a tap without a drag, so scrolling the chart by touch
   doesn't locate. That's the transport design §4.1 rule (act on
   release inside the target).
+  While **Set loop** is armed, a press or drag on the sheet sets the
+  loop brace instead, and never locates (`docs/loop-brace-design.md`).
 - **Feedback:** the tapped bar gets a pending outline at once. When the
   locate's re-read state comes back, the normal stopped outline (§3.2)
   lands on the bar Live actually reports. A refusal or `no confirmation
