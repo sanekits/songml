@@ -662,7 +662,8 @@ _MIX_JS = """
 
   // User scrolls, not 'scroll' events (our own scrolling fires those too). Scrolls inside
   // the panel (the mute tray) and in the editor don't count.
-  var NAV_KEYS = ['PageUp', 'PageDown', 'ArrowUp', 'ArrowDown', 'Home', 'End', ' '];
+  // Space isn't one: it's the transport key and never scrolls (#28, onSpace below).
+  var NAV_KEYS = ['PageUp', 'PageDown', 'ArrowUp', 'ArrowDown', 'Home', 'End'];
   function userScroll(e) {
     if (paused || !anchor || !anchor.playing || editOpen()) return;
     if (e.target && e.target.nodeType === 1 && panel.contains(e.target)) return;
@@ -675,7 +676,6 @@ _MIX_JS = """
     if (NAV_KEYS.indexOf(e.key) < 0 || e.altKey || e.ctrlKey || e.metaKey) return;
     var t = e.target && e.target.closest ? e.target : null;
     if (t && t.closest('input, textarea, select, [contenteditable]')) return;
-    if (t && e.key === ' ' && t.closest('button')) return;  // Space presses the button
     userScroll(e);
   });
   followBtn.addEventListener('click', function () {
@@ -940,11 +940,42 @@ _MIX_JS = """
 
   // Buttons act on click, which fires only when the press is released inside the
   // target: a finger sliding off cancels (§4.1).
-  playBtn.addEventListener('click', function () {
+  function onPlay() {
     setPaused(false);  // Play resumes follow (§4.2)
     command('play', null, playBtn);
-  });
-  stopBtn.addEventListener('click', function () { command('stop', null, stopBtn); });
+  }
+  function onStop() { command('stop', null, stopBtn); }
+  playBtn.addEventListener('click', onPlay);
+  stopBtn.addEventListener('click', onStop);
+
+  // Spacebar toggles Play/Stop, as in Live (#28), through the buttons' own handlers: same
+  // busy outline, same re-read, same flash when Live doesn't confirm. It never scrolls the
+  // page. Typing keeps its spaces: with the edit overlay open, or focus in a field.
+  function spaceIsTransport(e) {
+    if (e.key !== ' ' || e.altKey || e.ctrlKey || e.metaKey || e.isComposing) return false;
+    if (editOpen()) return false;
+    var t = e.target && e.target.nodeType === 1 ? e.target : null;
+    return !(t && (t.isContentEditable || t.closest('input, textarea, select')));
+  }
+  function onSpace() {
+    if (busy) return;  // a command is in flight: its busy outline is showing
+    var s = state, up = !!s && s.live === 'ok';
+    if (up && s.playing === true) onStop();
+    else if (up && s.playing === false) onPlay();
+    else flash('Space: transport not available (' + (statusMsg || 'Live state unknown') + ')');
+  }
+  // Capture phase, so it runs before anything on the page. preventDefault on keydown stops
+  // the scroll; on keyup too, because a focused button fires its click on Space's keyup:
+  // without it, Space on a focused Play would toggle twice.
+  window.addEventListener('keydown', function (e) {
+    if (!spaceIsTransport(e)) return;
+    e.preventDefault();
+    if (e.repeat) return;  // a held space doesn't strobe play/stop
+    onSpace();
+  }, true);
+  window.addEventListener('keyup', function (e) {
+    if (spaceIsTransport(e)) e.preventDefault();
+  }, true);
   homeBtn.addEventListener('click', function () { panelLocate(0, homeBtn); });
   prevBtn.addEventListener('click', function () {
     // From mid-bar, back to this bar's start; from a bar start, the previous bar.
