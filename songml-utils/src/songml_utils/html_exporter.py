@@ -385,8 +385,20 @@ _MIX_CSS = """
 .mix-dhead,.mix-dfoot{display:flex;align-items:center;gap:8px;padding:4px 8px;flex:none}
 .mix-dhead{border-bottom:1px solid #3c4043}
 .mix-dtitle{flex:1;font-size:20px;font-weight:700;padding-left:6px}
-.mix-dfoot{border-top:1px solid #3c4043;color:#fbbc04;font-size:15px;min-height:40px}
-.mix-dfoot[hidden]{display:none}
+.mix-dfoot{flex-direction:column;align-items:stretch;justify-content:center;gap:2px;
+  border-top:1px solid #3c4043;color:#bdc1c6;font-size:15px;min-height:40px}
+.mix-dfoot[hidden],.mix-dfoot div[hidden]{display:none}
+.mix-dprob,.mix-hmuted{color:#fbbc04}
+/* Hide's manage mode (§5.1): every node in place, hidden ones at 40 % with the eye-off mark;
+   nodes hidden only by an ancestor are dimmed and not tappable. */
+.mix-drawer.manage .mix-dhead{background:#3b3420}
+.mix-drawer.manage .mix-dtitle{font-size:16px;font-weight:400}
+#songml-mix .mix-showall[hidden]{display:none}
+#songml-mix .mix-showall.confirm{background:#fbbc04;color:#202124;font-weight:700}
+.mix-row.hid,.mix-row.hid-anc{opacity:.4}
+#songml-mix .mix-row.hid-anc button:disabled{opacity:1}
+.mix-eye{display:inline-block;vertical-align:-3px;margin-right:6px}
+.mix-eye[hidden]{display:none}
 .mix-tree{flex:1;overflow-y:auto;overscroll-behavior:contain;padding:6px 8px}
 .mix-row{display:flex;align-items:stretch;margin:0 0 4px;border-left:10px solid
   var(--track-color,#808080);border-radius:6px;background:#e8eaed;color:#202124}
@@ -450,7 +462,8 @@ _MIX_JS = """
   var followBtn = $('mix-follow');
   var loopBtn = $('mix-loop'), braceBtn = $('mix-brace');
   var drawer = $('mix-drawer'), tree = $('mix-tree'), dfoot = $('mix-dfoot');
-  var dcloseBtn = $('mix-dclose');
+  var dcloseBtn = $('mix-dclose'), dtitle = $('mix-dtitle');
+  var hideBtn = $('mix-hide'), showAllBtn = $('mix-showall');
 
   var state = null;          // last state read from the server
   var renderedRev = null;    // tracks_rev the tree was built for
@@ -918,14 +931,22 @@ _MIX_JS = """
   // -- Track tree drawer (docs/track-tree-design.md §3, §4, §6, §7) ----------------------
   // The tree comes from each track's `group` (its parent's index, or null), never from
   // is_grouped. Expand/collapse is the page's own state, keyed by name path; Live's fold
-  // state is neither read nor written. Hide is slice R2: `hidden` is kept as read.
+  // state is neither read nor written. Hide (§5) is a flag on a node, keyed by name path in
+  // the same store; a node is drawn only if neither it nor an ancestor is hidden (§4.3).
   var KEY_TREE = 'songml.mix.tree.v1';
-  var NO_STORAGE = 'collapse not saved: browser storage unavailable';
+  var NO_STORAGE = 'hide not saved: browser storage unavailable';
   var store = { hidden: [], collapsed: [] };  // name paths, format v1 (§5.3)
   var collapsed = {};       // pathKey -> true, from store.collapsed
+  var hiddenKeys = {};      // pathKey -> true, from store.hidden
   var storeProblem = '';    // the footer's text when the store can't be read or written
   var storeLocked = false;  // the saved value is unreadable: never overwrite it ourselves
   var nodes = [];           // tree nodes in Live order: {t, parent, depth, path, leaves, ...}
+  var manage = false;       // hide's manage mode (§5.1); never persisted, loads start normal
+  var confirmTimer = 0;     // Show all's confirming tap is armed while this runs
+  var EYE_OFF = '<svg width="20" height="20" viewBox="0 0 24 24" fill="none" ' +
+    'stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M2 12s3.5-7 10-7 ' +
+    '10 7 10 7-3.5 7-10 7S2 12 2 12z"/><circle cx="12" cy="12" r="3"/>' +
+    '<line x1="3" y1="21" x2="21" y2="3"/></svg>';
 
   function pathKey(p) { return JSON.stringify(p); }
 
@@ -952,14 +973,22 @@ _MIX_JS = """
       try { v = JSON.parse(raw); } catch (e) { v = null; }
       if (!v || typeof v !== 'object' || Array.isArray(v) ||
           !validPaths(v.hidden) || !validPaths(v.collapsed)) {
-        storeProblem = 'saved tree state unreadable';  // loud, and left as it is
+        // Loud, and left as it is: not read as empty, not overwritten. Show all (confirmed)
+        // is the one way to replace it (§5.3).
+        storeProblem = 'saved hide list unreadable';
         storeLocked = true;
         return;
       }
     }
     store = v ? { hidden: v.hidden, collapsed: v.collapsed } : { hidden: [], collapsed: [] };
-    collapsed = {};
-    store.collapsed.forEach(function (p) { collapsed[pathKey(p)] = true; });
+    collapsed = keySet(store.collapsed);
+    hiddenKeys = keySet(store.hidden);
+  }
+
+  function keySet(paths) {
+    var m = {};
+    paths.forEach(function (p) { m[pathKey(p)] = true; });
+    return m;
   }
 
   function saveStore() {
@@ -972,9 +1001,31 @@ _MIX_JS = """
     }
   }
 
-  function drawFoot() {
-    dfoot.textContent = storeProblem;
-    dfoot.hidden = !storeProblem;
+  function hiddenByHide() {  // nodes of this set that hide keeps out of the normal tree
+    return nodes.filter(function (n) { return n.selfHidden || n.ancHidden; });
+  }
+
+  // The footer (§3.2, §5.2): a store problem, and `9 hidden · 1 of them muted` with the
+  // muted part amber, since a hidden muted track is easy to forget. Muted counts leaves.
+  function drawFoot(mute) {
+    var prob = $('mix-dprob'), cnt = $('mix-dcount');
+    prob.textContent = storeProblem;
+    prob.hidden = !storeProblem;
+    var hid = hiddenByHide();
+    var k = hid.filter(function (n) { return !n.t.foldable && mute[n.t.index]; }).length;
+    cnt.textContent = '';
+    if (hid.length) {
+      cnt.appendChild(document.createTextNode(hid.length + ' hidden'));
+      if (k) {
+        var m = document.createElement('span');
+        m.className = 'mix-hmuted';
+        m.textContent = ' \\u00b7 ' + k + ' of them muted';
+        cnt.appendChild(m);
+      }
+    }
+    cnt.hidden = !hid.length;
+    showAllBtn.disabled = !hid.length && !storeLocked;
+    dfoot.hidden = !storeProblem && !hid.length;
   }
 
   function trackColor(t) { return '#' + ('000000' + t.color.toString(16)).slice(-6); }
@@ -1018,7 +1069,7 @@ _MIX_JS = """
       nodes.push(node);
       tree.appendChild(makeRow(node));
     }
-    applyCollapse();
+    applyView();
     tree.scrollTop = scroll;
   }
 
@@ -1041,6 +1092,11 @@ _MIX_JS = """
     b.className = 'mix-name';
     b.dataset.index = String(t.index);
     b.dataset.name = t.name;
+    node.eye = document.createElement('span');
+    node.eye.className = 'mix-eye';
+    node.eye.innerHTML = EYE_OFF;
+    node.eye.hidden = true;
+    b.appendChild(node.eye);
     var label = document.createElement('span');
     label.className = 'mix-label';
     label.textContent = t.name;  // the full name, wrapped: never clamped (§3.2)
@@ -1055,7 +1111,13 @@ _MIX_JS = """
     node.why.textContent = 'silenced by group';
     node.why.hidden = true;
     b.appendChild(node.why);
-    b.addEventListener('click', function () { onMute(node); });
+    node.hwhy = document.createElement('span');
+    node.hwhy.className = 'mix-why mix-hwhy';
+    node.hwhy.textContent = 'hidden with its group';
+    node.hwhy.hidden = true;
+    b.appendChild(node.hwhy);
+    // In manage mode a row tap toggles hide and never mutes (§5.1).
+    b.addEventListener('click', function () { if (manage) toggleHidden(node); else onMute(node); });
     row.appendChild(b);
     node.row = row;
     node.btn = b;
@@ -1067,9 +1129,19 @@ _MIX_JS = """
     return false;
   }
 
-  function applyCollapse() {
+  // Collapse and hide, from the page's state. Outside manage mode a hidden node isn't drawn
+  // at all; in it, every node is drawn in place with its hide look (§5.1).
+  function applyView() {
     nodes.forEach(function (n) {
-      n.row.hidden = folded(n);
+      n.selfHidden = !!hiddenKeys[n.key];
+      n.ancHidden = false;
+      for (var a = n.parent; a; a = a.parent) if (hiddenKeys[a.key]) n.ancHidden = true;
+      var hideLook = manage && (n.selfHidden || n.ancHidden);
+      n.row.hidden = folded(n) || (!manage && (n.selfHidden || n.ancHidden));
+      n.row.classList.toggle('hid', manage && n.selfHidden);
+      n.row.classList.toggle('hid-anc', manage && n.ancHidden && !n.selfHidden);
+      n.eye.hidden = !(manage && n.selfHidden);
+      n.hwhy.hidden = !(hideLook && !n.selfHidden);
       if (!n.chev) return;
       var open = !collapsed[n.key];
       n.chev.textContent = open ? '\\u25be' : '\\u25b8';
@@ -1077,43 +1149,104 @@ _MIX_JS = """
       n.chev.setAttribute('aria-label', (open ? 'Collapse ' : 'Expand ') + n.t.name);
     });
     drawMutes();
-    drawFoot();
+  }
+
+  function togglePath(map, list, node) {  // flips node's path in a store list; the new list
+    if (map[node.key]) {
+      delete map[node.key];
+      return list.filter(function (p) { return pathKey(p) !== node.key; });
+    }
+    map[node.key] = true;
+    return list.concat([node.path]);
   }
 
   function toggleCollapse(node) {
-    if (collapsed[node.key]) {
-      delete collapsed[node.key];
-      store.collapsed = store.collapsed.filter(function (p) { return pathKey(p) !== node.key; });
-    } else {
-      collapsed[node.key] = true;
-      store.collapsed = store.collapsed.concat([node.path]);
-    }
+    store.collapsed = togglePath(collapsed, store.collapsed, node);
     saveStore();
-    applyCollapse();
+    applyView();
   }
 
-  function drawMutes() {  // mute look, silenced-by-group and collapsed counts, from state
+  // Hide touches only this node's own flag: its subtree follows it, and the children's own
+  // flags stay as they were (§4.3). Hide never acts on the mix (§5.2).
+  function toggleHidden(node) {
+    if (node.ancHidden && !node.selfHidden) return;  // not tappable: un-hide the group
+    disarmShowAll();
+    store.hidden = togglePath(hiddenKeys, store.hidden, node);
+    saveStore();
+    applyView();
+  }
+
+  function setManage(on) {
+    manage = on;
+    drawer.classList.toggle('manage', on);
+    dtitle.textContent = on ? 'Hiding \\u2014 tap to hide or show' : 'Tracks';
+    hideBtn.textContent = on ? 'Done' : 'Hide\\u2026';
+    hideBtn.setAttribute('aria-pressed', on ? 'true' : 'false');
+    showAllBtn.hidden = !on;
+    disarmShowAll();
+    applyView();
+    armIdle();  // manage mode's longer idle time starts now (§6.2)
+  }
+
+  function disarmShowAll() {
+    clearTimeout(confirmTimer);
+    confirmTimer = 0;
+    showAllBtn.classList.remove('confirm');
+    showAllBtn.textContent = 'Show all';
+  }
+
+  // Show all (§5.1, §5.3): one confirming tap, then clears the hidden flag of every node in
+  // this set. Other sets' paths stay. With an unreadable saved value it is the invited
+  // reset: the confirmed tap writes a fresh v1 value over it.
+  function onShowAll() {
+    var n = hiddenByHide().length;
+    if (!confirmTimer) {
+      if (!n && !storeLocked) return;
+      showAllBtn.classList.add('confirm');
+      showAllBtn.textContent = n ? 'Show all ' + n + '?' : 'Show all: replace the saved list?';
+      confirmTimer = setTimeout(disarmShowAll, 5000);
+      return;
+    }
+    disarmShowAll();
+    var here = {};
+    nodes.forEach(function (x) { here[x.key] = true; });
+    store.hidden = store.hidden.filter(function (p) { return !here[pathKey(p)]; });
+    hiddenKeys = keySet(store.hidden);
+    storeLocked = false;
+    storeProblem = '';
+    saveStore();
+    applyView();
+  }
+
+  function drawMutes() {  // mute look, silenced-by-group, counts and footer, from state
     var s = state, up = !!s && s.live === 'ok', mute = {};
     if (s) s.tracks.forEach(function (t) { mute[t.index] = t.mute; });
     nodes.forEach(function (n) {
       var muted = !!mute[n.t.index], silenced = false;
       for (var a = n.parent; a && !muted; a = a.parent) if (mute[a.t.index]) silenced = true;
+      // A hidden muted track keeps its muted look in manage mode (§5.2).
       n.row.classList.toggle('muted', muted);
       n.row.classList.toggle('silenced', silenced);
       n.why.hidden = !silenced;
-      n.btn.setAttribute('aria-pressed', muted ? 'true' : 'false');
-      n.btn.disabled = busy || !up;
-      if (n.count) {
+      if (manage) {  // the row is a hide toggle: it doesn't need Live, only a visible flag
+        n.btn.setAttribute('aria-pressed', n.selfHidden ? 'true' : 'false');
+        n.btn.disabled = n.ancHidden && !n.selfHidden;
+      } else {
+        n.btn.setAttribute('aria-pressed', muted ? 'true' : 'false');
+        n.btn.disabled = busy || !up;
+      }
+      if (n.count) {  // counts every leaf under it, hidden ones too (§5.2)
         var k = n.leaves.filter(function (l) { return mute[l.t.index]; }).length;
         n.count.textContent = collapsed[n.key] && n.leaves.length
           ? ' \\u00b7 ' + k + ' of ' + n.leaves.length + ' muted' : '';
       }
     });
+    drawFoot(mute);
   }
 
   // Auto-hide (§6.2): Play, a tap outside, IDLE_MS untouched, x, the toggle, Esc, the edit
-  // overlay opening, the tab going hidden. Hide's manage mode (30 s) is slice R2.
-  var IDLE_MS = 10000, idleTimer = 0;
+  // overlay opening, the tab going hidden. Manage mode lengthens the idle time to 30 s.
+  var IDLE_MS = 10000, MANAGE_IDLE_MS = 30000, idleTimer = 0;
   var swallowClick = false;  // the chart tap that closed the drawer: it does nothing else
 
   function setDrawer(on) {
@@ -1123,6 +1256,7 @@ _MIX_JS = """
     toggleBtn.classList.toggle('lit', on);
     toggleBtn.setAttribute('aria-expanded', on ? 'true' : 'false');
     clearTimeout(idleTimer);
+    if (!on && manage) setManage(false);  // closing leaves manage mode (§5.1)
     if (on) {
       tree.scrollTop = 0;
       armIdle();
@@ -1136,7 +1270,7 @@ _MIX_JS = """
     idleTimer = setTimeout(function () {
       if (busy) { armIdle(); return; }  // a command in flight counts as a touch
       setDrawer(false);
-    }, IDLE_MS);
+    }, manage ? MANAGE_IDLE_MS : IDLE_MS);
   }
 
   drawer.addEventListener('pointerdown', armIdle);
@@ -1168,10 +1302,12 @@ _MIX_JS = """
   window.addEventListener('storage', function (e) {
     if (e.key !== KEY_TREE && e.key !== null) return;
     loadStore();
-    applyCollapse();
+    applyView();
   });
   toggleBtn.addEventListener('click', function () { setDrawer(!drawerOpen); });
   dcloseBtn.addEventListener('click', function () { setDrawer(false); });
+  hideBtn.addEventListener('click', function () { setManage(!manage); });
+  showAllBtn.addEventListener('click', onShowAll);
 
   function render() {
     var s = state;
@@ -1386,9 +1522,11 @@ _MIX_HTML = """<div id="songml-mix" role="region" aria-label="Mixroom transport"
 </div>
 <div class="mix-drawer" role="dialog" aria-label="Tracks">
 <div class="mix-dhead"><span class="mix-dtitle">Tracks</span>
+<button type="button" class="mix-showall" hidden>Show all</button>
+<button type="button" class="mix-hide" aria-pressed="false">Hide&hellip;</button>
 <button type="button" class="mix-dclose" aria-label="Close tracks">&times;</button></div>
 <div class="mix-tree"></div>
-<div class="mix-dfoot" hidden></div>
+<div class="mix-dfoot" hidden><div class="mix-dprob"></div><div class="mix-dcount"></div></div>
 </div>
 </div>
 """

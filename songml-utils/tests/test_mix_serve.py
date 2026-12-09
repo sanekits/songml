@@ -511,3 +511,29 @@ def test_drawer_auto_hide_rules_present() -> None:
 def test_no_drawer_without_panel(kw: dict) -> None:
     page = _page(**kw)
     assert "mix-drawer" not in page and "songml.mix.tree" not in page
+
+
+# -- track tree hide, slice R2 (docs/track-tree-design.md §5) -----------------------------
+
+
+def test_drawer_has_hide_manage_mode() -> None:
+    page = _page(editable=True, write_token=TOKEN, song_path="song.songml", mixroom=True)
+    # Header: Tracks, Hide..., x; Show all only shows in manage mode.
+    assert '<button type="button" class="mix-showall" hidden>Show all</button>' in page
+    assert (
+        '<button type="button" class="mix-hide" aria-pressed="false">Hide&hellip;</button>' in page
+    )
+    assert "'Hiding \\u2014 tap to hide or show'" in page
+    # Manage mode's idle time is 30 s; closing the drawer leaves manage mode.
+    assert "MANAGE_IDLE_MS = 30000" in page
+    assert "if (!on && manage) setManage(false);" in page
+    # In manage mode a row tap toggles hide and never mutes.
+    assert "if (manage) toggleHidden(node); else onMute(node);" in page
+
+
+def test_hide_store_failures_are_loud() -> None:
+    page = _page(editable=True, write_token=TOKEN, song_path="song.songml", mixroom=True)
+    assert "'hide not saved: browser storage unavailable'" in page
+    assert "'saved hide list unreadable'" in page
+    assert "if (storeLocked) return;" in page  # never overwrites an unreadable value itself
+    assert "try/catch" not in page and "catch (e) { }" not in page
