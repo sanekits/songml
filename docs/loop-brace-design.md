@@ -40,6 +40,10 @@ gesture:
   a second press on Set loop all disarm without sending anything.
 - The click that follows the release is swallowed, so a brace gesture never
   also locates.
+- The **L** key (l or L) does what a tap on Set loop does: arm, or disarm
+  when armed (#37). Not while typing (edit overlay open, focus in a field),
+  not with Ctrl/Alt/Meta, and a held L is one press. It goes through the
+  button's own click, so L does nothing while the button is disabled.
 
 Options I considered and rejected:
 

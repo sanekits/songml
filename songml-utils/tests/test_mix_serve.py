@@ -454,6 +454,19 @@ def test_panel_space_toggles_transport() -> None:
     assert "t.isContentEditable || t.closest('input, textarea, select')" in page
 
 
+def test_panel_l_key_arms_set_loop() -> None:
+    # L does what a tap on Set loop does (#37): the button's own click, so a disabled
+    # button ignores it; both cases; typing guards shared with Space; no strobe.
+    page = _page(editable=True, write_token=TOKEN, song_path="song.songml", mixroom=True)
+    assert "if (!panelKey(e, 'l') && !panelKey(e, 'L')) return;" in page
+    assert "braceBtn.click();" in page
+    assert "function spaceIsTransport(e) { return panelKey(e, ' '); }" in page
+    assert "if (e.key !== key || e.altKey || e.ctrlKey || e.metaKey || e.isComposing)" in page
+    handler = page.split("if (!panelKey(e, 'l')")[1].split("}, true);")[0]
+    assert "if (e.repeat) return;" in handler
+    assert handler.index("e.repeat") < handler.index("braceBtn.click()")
+
+
 def test_space_is_not_a_scroll_key() -> None:
     # Space no longer scrolls, so it must not pause follow (sync design §4.2).
     page = _page(editable=True, write_token=TOKEN, song_path="song.songml", mixroom=True)
@@ -470,6 +483,7 @@ def test_space_is_not_a_scroll_key() -> None:
 def test_no_space_handler_without_panel(kw: dict) -> None:
     page = _page(**kw)
     assert "spaceIsTransport" not in page
+    assert "panelKey" not in page
     assert "keydown" not in page
 
 
