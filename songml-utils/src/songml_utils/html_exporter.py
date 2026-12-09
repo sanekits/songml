@@ -400,6 +400,17 @@ body.sync-tap .song .strip{cursor:pointer}
    starts drag-and-drop and swallows the next tap. */
 .song .strip{-webkit-user-select:none;user-select:none}
 #songml-mix .mix-follow.lit{background:#ff6d00;color:#202124;font-weight:700}
+/* Loop brace (songml#26): Live's brace on the bar-number cells, solid when looping is on,
+   hatched when off. While "Set loop" is armed, a drag on the sheet sets the brace and
+   doesn't scroll. */
+#songml-mix .mix-loop.lit{background:#1a73e8;color:#fff;font-weight:700}
+#songml-mix .mix-brace.lit{background:#fbbc04;color:#202124;font-weight:700}
+body.loop-on .song .bar-num.loop-in{background:#1a73e8;color:#fff}
+body.loop-on .song .bar-num.loop-in .bar-elapsed{color:#e8f0fe}
+body.loop-off .song .bar-num.loop-in{
+  background:repeating-linear-gradient(135deg,rgba(26,115,232,.35) 0 6px,transparent 6px 12px)}
+.song .bar-num.loop-pending{background:#fbbc04;color:#202124}
+body.loop-arm .song .strip{touch-action:none;cursor:crosshair}
 """
 
 _MIX_JS = """
@@ -420,6 +431,7 @@ _MIX_JS = """
   var msgEl = $('mix-msg'), toggleBtn = $('mix-toggle'), grid = $('mix-grid');
   var homeBtn = $('mix-home'), prevBtn = $('mix-prev'), nextBtn = $('mix-next');
   var followBtn = $('mix-follow');
+  var loopBtn = $('mix-loop'), braceBtn = $('mix-brace');
 
   var state = null;          // last state read from the server
   var renderedRev = null;    // tracks_rev the mute grid was built for
@@ -664,7 +676,7 @@ _MIX_JS = """
   // the panel (the mute tray) and in the editor don't count.
   var NAV_KEYS = ['PageUp', 'PageDown', 'ArrowUp', 'ArrowDown', 'Home', 'End', ' '];
   function userScroll(e) {
-    if (paused || !anchor || !anchor.playing || editOpen()) return;
+    if (paused || !anchor || !anchor.playing || editOpen() || braceArmed) return;
     if (e.target && e.target.nodeType === 1 && panel.contains(e.target)) return;
     setPaused(true);
   }
@@ -741,6 +753,7 @@ _MIX_JS = """
   }
 
   async function onTap(e) {
+    if (braceArmed || braceEnded) { braceEnded = false; return; }  // a brace drag, not a tap
     var idx = barAt(e);
     var moved = downAt && Math.abs(e.clientX - downAt.x) + Math.abs(e.clientY - downAt.y) > 10;
     downAt = null;
@@ -758,6 +771,127 @@ _MIX_JS = """
     downAt = { x: e.clientX, y: e.clientY };
   }, true);
   document.addEventListener('click', onTap);
+
+  // -- Loop brace (songml#26) -----------------------------------------------------------
+  // "Set loop" arms one drag on the sheet: press on a bar = loop start (its beat 1),
+  // release on a bar = loop end, included. The drag sets the brace and switches looping
+  // on. The Loop button only switches looping on or off; it never moves the brace. The
+  // sheet shows the brace Live reports, never one it only asked for.
+  var braceArmed = false;  // the next press on the sheet starts a brace drag
+  var braceFrom = null;    // chartBars index the drag started on, while dragging
+  var braceEnded = false;  // a drag just ended: swallow the click that follows it
+  var loopKey = '';        // the brace the bar cells were last drawn for
+
+  function braceState() {  // '' when a brace may be set from the sheet, else why not
+    var s = state;
+    if (!s || s.live !== 'ok') return 'Live not answering';
+    if (busy) return 'busy';
+    if (editOpen()) return 'editor open';
+    if (!chartBars.length) return 'no bars';
+    return syncReason(s);
+  }
+
+  function setArmed(on) {
+    braceArmed = on;
+    braceFrom = null;
+    document.body.classList.toggle('loop-arm', on);
+    braceBtn.classList.toggle('lit', on);
+    braceBtn.setAttribute('aria-pressed', on ? 'true' : 'false');
+    markPending(-1, -1);
+    if (on) flash('drag across the bars to loop (Set loop again to cancel)', 6000);
+  }
+
+  function markPending(lo, hi) {
+    chartBars.forEach(function (b, i) {
+      b.el.classList.toggle('loop-pending', i >= lo && i <= hi);
+    });
+  }
+
+  function barUnder(x, y) {  // chartBars index under a viewport point, or -1
+    var el = document.elementFromPoint(x, y);
+    return el ? barAt({ target: el, clientX: x }) : -1;
+  }
+
+  function braceDown(e) {
+    if (!braceArmed || e.button > 0) return;
+    var idx = barAt(e);
+    if (idx < 0) return;  // not on the chart: the press does whatever it did before
+    e.preventDefault();
+    braceFrom = idx;
+    markPending(idx, idx);
+  }
+
+  function braceMove(e) {
+    if (braceFrom === null) return;
+    var idx = barUnder(e.clientX, e.clientY);
+    if (idx >= 0) markPending(Math.min(braceFrom, idx), Math.max(braceFrom, idx));
+  }
+
+  async function braceUp(e) {
+    if (braceFrom === null) return;
+    var from = braceFrom, to = barUnder(e.clientX, e.clientY);
+    braceEnded = true;
+    setTimeout(function () { braceEnded = false; }, 400);  // in case no click follows
+    setArmed(false);
+    if (to < 0) { flash('loop not set: release on a bar'); return; }
+    var lo = Math.min(from, to), hi = Math.max(from, to);  // dragged back: still lo..hi
+    var why = braceState();
+    if (why) { flash('loop not set: ' + why); return; }
+    if (chartBars[lo].beat < 0) { flash('loop not set: that bar is before Live bar 1'); return; }
+    markPending(lo, hi);
+    await command('brace', {
+      start: chartBars[lo].beat,
+      length: chartBars[hi].beat - chartBars[lo].beat + chartBarLen
+    }, braceBtn);
+    markPending(-1, -1);
+  }
+
+  document.addEventListener('pointerdown', braceDown);
+  document.addEventListener('pointermove', braceMove);
+  document.addEventListener('pointerup', braceUp);
+  document.addEventListener('pointercancel', function () {
+    if (braceFrom !== null) { setArmed(false); flash('loop not set: the drag was cancelled'); }
+  });
+  window.addEventListener('keydown', function (e) {
+    if (e.key === 'Escape' && braceArmed) setArmed(false);
+  });
+  braceBtn.addEventListener('click', function () { setArmed(!braceArmed); });
+  loopBtn.addEventListener('click', function () {
+    command('loop', { on: !(state && state.loop && state.loop.on) }, loopBtn);
+  });
+
+  function loopLabel(lp, len) {  // the brace in Live bars, as the position readout counts
+    if (lp.start === null || lp.length === null) return 'Loop';
+    var a = lp.start / len, n = lp.length / len;
+    var whole = Math.abs(a - Math.round(a)) < 1e-3 && Math.abs(n - Math.round(n)) < 1e-3;
+    if (!whole) return 'Loop beats ' + (+lp.start.toFixed(2)) + '+' + (+lp.length.toFixed(2));
+    a = Math.round(a) + 1; n = Math.round(n);
+    return 'Loop ' + (n === 1 ? 'bar ' + a : a + '\\u2013' + (a + n - 1));
+  }
+
+  function drawLoop(s) {  // the Loop button and the brace on the bar cells
+    var lp = s && s.live === 'ok' && s.loop ? s.loop : null;
+    var known = !!lp && lp.on !== null;
+    loopBtn.disabled = busy || !known;
+    loopBtn.classList.toggle('lit', known && lp.on);
+    loopBtn.setAttribute('aria-pressed', known && lp.on ? 'true' : 'false');
+    var len = barLen(s || {});
+    loopBtn.textContent = lp && len ? loopLabel(lp, len) : 'Loop';
+    var why = braceState();
+    braceBtn.disabled = !braceArmed && !!why;
+    if (braceArmed && why && braceFrom === null) setArmed(false);
+    var draw = known && !(s && syncReason(s)) && lp.start !== null && lp.length !== null;
+    var key = draw ? [lp.on, lp.start, lp.length].join(',') : '';
+    if (key === loopKey) return;
+    loopKey = key;
+    document.body.classList.toggle('loop-on', draw && lp.on);
+    document.body.classList.toggle('loop-off', draw && !lp.on);
+    var end = draw ? lp.start + lp.length : 0;
+    chartBars.forEach(function (b) {
+      b.el.classList.toggle('loop-in', draw && b.beat < end - 1e-6 &&
+                            b.beat + chartBarLen > lp.start + 1e-6);
+    });
+  }
 
   function setExpanded(on) {
     expanded = on;
@@ -817,6 +951,7 @@ _MIX_JS = """
       [playBtn, stopBtn, homeBtn, prevBtn, nextBtn].forEach(function (b) { b.disabled = true; });
       Array.prototype.forEach.call(grid.querySelectorAll('.mix-tile'),
                                    function (b) { b.disabled = true; });
+      drawLoop(null);
       syncUpdated();
       return;
     }
@@ -844,6 +979,7 @@ _MIX_JS = """
       b.setAttribute('aria-pressed', t && t.mute ? 'true' : 'false');
       b.disabled = busy || !up;
     });
+    drawLoop(s);
     syncUpdated();
   }
 
@@ -975,6 +1111,8 @@ _MIX_HTML = """<div id="songml-mix" role="region" aria-label="Mixroom transport"
 </span>
 <span class="mix-pos">bar &ndash;</span>
 <button type="button" class="mix-follow" aria-label="Follow the playhead" disabled>Follow</button>
+<button type="button" class="mix-loop" aria-pressed="false" disabled>Loop</button>
+<button type="button" class="mix-brace" aria-pressed="false" disabled>Set loop</button>
 <span class="mix-meta"></span>
 <span class="mix-live"><span class="mix-dot"></span><span class="mix-live-text">Live &hellip;</span></span>
 <span class="mix-msg" role="status"></span>

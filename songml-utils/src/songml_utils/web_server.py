@@ -111,7 +111,7 @@ _MAX_FILE_OP_BYTES = 4096  # max POST /api/{create,rename,delete} body
 # HTTP status for each mix command outcome (design §3.3, §4.2). Every response carries
 # the re-read state, so the page shows what Live reports whatever the outcome.
 _MIX_STATUS_HTTP = {"ok": 200, "refused": 409, "unconfirmed": 504, "unreachable": 502}
-_MIX_COMMANDS = ("play", "stop", "locate", "mute")
+_MIX_COMMANDS = ("play", "stop", "locate", "mute", "loop", "brace")
 
 
 class _Handler(BaseHTTPRequestHandler):
@@ -545,7 +545,7 @@ class _Handler(BaseHTTPRequestHandler):
         self._send_json(200, {"ok": True, "state": mix.state()})
 
     def _handle_mix_command(self, command: str):
-        # POST /api/mix/{play,stop,locate,mute} with "token" in the JSON body.
+        # POST /api/mix/{play,stop,locate,mute,loop,brace} with "token" in the JSON body.
         # -> {"ok", "status", "error", "state"}; HTTP status from _MIX_STATUS_HTTP.
         mix = self._mix_or_404()
         if mix is None:
@@ -560,6 +560,10 @@ class _Handler(BaseHTTPRequestHandler):
             result = mix.stop()
         elif command == "locate":
             result = mix.locate(payload.get("beat"))
+        elif command == "loop":
+            result = mix.set_loop(payload.get("on"))
+        elif command == "brace":
+            result = mix.brace(payload.get("start"), payload.get("length"))
         else:
             result = mix.mute(payload.get("index"), payload.get("name"), payload.get("mute"))
         self._send_json(

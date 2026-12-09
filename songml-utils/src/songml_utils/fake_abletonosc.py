@@ -17,7 +17,8 @@ things the M0 spike found on the real rig (sanekits/songml#14, 2026-11-22):
 
 Faults for tests: ``silent`` (receive but never answer), ``ignore`` (addresses whose
 *effects and replies* are dropped), and ``reply_delay`` (seconds added before each reply).
-``int_mutes`` answers ``track/get/mute`` with int 0/1 instead of T/F, which real
+``stale_loop_reads`` makes the next N reads of a loop property after its set return the
+old value (AbletonOSC answers a same-tick read before the write lands). ``int_mutes`` answers ``track/get/mute`` with int 0/1 instead of T/F, which real
 AbletonOSC may do.
 """
 
@@ -61,6 +62,10 @@ class FakeSong:
     # While playing: position = play_base + elapsed * tempo / 60.
     play_base: float = 0.0
     play_t0: float = 0.0
+    # The arrangement loop brace, in beats. The fake doesn't wrap playback at the brace.
+    loop: bool = False
+    loop_start: float = 0.0
+    loop_length: float = 16.0
 
 
 class FakeAbletonOSC:
@@ -81,6 +86,8 @@ class FakeAbletonOSC:
         self.ignore: set[str] = set()
         self.reply_delay = 0.0
         self.int_mutes = False
+        self.stale_loop_reads = 0
+        self._stale: dict[str, tuple[OSCArg, int]] = {}  # loop prop -> (old value, reads left)
         # Seconds after continue/start_playing during which a locate is dropped (rig M2).
         self.start_latency = 0.0
         self.dead_reason: str | None = None
@@ -136,10 +143,21 @@ class FakeAbletonOSC:
             "/live/song/get/signature_numerator": lambda: [s.signature_numerator],
             "/live/song/get/signature_denominator": lambda: [s.signature_denominator],
             "/live/song/get/num_tracks": lambda: [len(tracks)],
+            "/live/song/get/loop": lambda: [s.loop],
+            "/live/song/get/loop_start": lambda: [float(s.loop_start)],
+            "/live/song/get/loop_length": lambda: [float(s.loop_length)],
         }
         if address == "/live/test":
             return [(address, ["ok"])]
         if address in song_get:
+            prop = address.rsplit("/", 1)[1]
+            if prop in self._stale:
+                old, left = self._stale[prop]
+                if left > 1:
+                    self._stale[prop] = (old, left - 1)
+                else:
+                    del self._stale[prop]
+                return [(address, [old])]
             return [(address, song_get[address]())]
         if address == "/live/song/start_playing":
             if not s.playing:
@@ -165,6 +183,18 @@ class FakeAbletonOSC:
                 s.play_t0 = self.clock()
             else:
                 s.stopped_time = beat
+            return []
+        if address in (
+            "/live/song/set/loop",
+            "/live/song/set/loop_start",
+            "/live/song/set/loop_length",
+        ):
+            prop = address.rsplit("/", 1)[1]
+            old = getattr(s, prop)
+            if self.stale_loop_reads:
+                self._stale[prop] = (old, self.stale_loop_reads)
+            # Live's loop is a bool; an int 0/1 sets it too.
+            setattr(s, prop, bool(args[0]) if prop == "loop" else float(args[0]))
             return []
         if address == "/live/song/get/track_data":
             lo, hi, *props = args

@@ -99,7 +99,7 @@ def served(tmp_path) -> Iterator[Served]:
 # -- without --mixroom ---------------------------------------------------------------
 
 
-@pytest.mark.parametrize("command", ["play", "stop", "locate", "mute"])
+@pytest.mark.parametrize("command", ["play", "stop", "locate", "mute", "loop", "brace"])
 def test_commands_404_without_mixroom(tmp_path, command) -> None:
     cls = _make_handler(tmp_path, bars_per_row=8, write_token=TOKEN)
     status, _ = post(cls, f"/api/mix/{command}", {"token": TOKEN})
@@ -125,7 +125,7 @@ def test_state_needs_token(served) -> None:
     assert get(cls, "/api/mix/state?token=wrong")[0] == 403
 
 
-@pytest.mark.parametrize("command", ["play", "stop", "locate", "mute"])
+@pytest.mark.parametrize("command", ["play", "stop", "locate", "mute", "loop", "brace"])
 def test_commands_need_token(served, command) -> None:
     fake, _, cls = served
     assert post(cls, f"/api/mix/{command}", {})[0] == 403
@@ -231,6 +231,28 @@ def test_mute_stale_name_refused(served) -> None:
     assert fake.song.tracks[1].mute is False
 
 
+def test_brace_and_loop_routes(served) -> None:
+    fake, _, cls = served
+    status, body = post(cls, "/api/mix/brace", {"token": TOKEN, "start": 4, "length": 8})
+    assert (status, body["ok"]) == (200, True)
+    assert body["state"]["loop"] == {"on": True, "start": 4.0, "length": 8.0}
+    status, body = post(cls, "/api/mix/loop", {"token": TOKEN, "on": False})
+    assert (status, body["ok"]) == (200, True)
+    assert body["state"]["loop"] == {"on": False, "start": 4.0, "length": 8.0}
+    assert fake.song.loop is False
+    assert state(cls)["loop"]["start"] == 4.0
+
+
+def test_brace_and_loop_refusals(served) -> None:
+    fake, _, cls = served
+    status, body = post(cls, "/api/mix/brace", {"token": TOKEN, "start": 4})
+    assert (status, body["status"]) == (409, "refused")
+    assert body["error"].startswith("length must be")
+    status, body = post(cls, "/api/mix/loop", {"token": TOKEN, "on": 1})
+    assert (status, body["status"]) == (409, "refused")
+    assert fake.song.loop is False
+
+
 def test_unconfirmed_is_504(served) -> None:
     fake, _, cls = served
     with fake.lock:
@@ -301,6 +323,19 @@ def test_panel_with_token_and_mixroom() -> None:
     assert "/api/mix/state" in page
     assert '"secret"' in page
     assert "__WRITE_TOKEN__" not in page
+
+
+def test_panel_has_loop_controls() -> None:
+    page = _page(editable=True, write_token=TOKEN, song_path="song.songml", mixroom=True)
+    assert 'class="mix-loop"' in page and 'class="mix-brace"' in page
+    assert "command('brace'" in page and "command('loop'" in page
+    # An armed drag mustn't scroll the sheet by touch (songml#26).
+    assert "body.loop-arm .song .strip{touch-action:none" in page
+
+
+def test_no_loop_controls_without_panel() -> None:
+    page = _page(editable=True, write_token=TOKEN, song_path="song.songml")
+    assert "mix-loop" not in page and "mix-brace" not in page and "loop-arm" not in page
 
 
 def test_no_panel_without_token() -> None:
