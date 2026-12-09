@@ -471,3 +471,43 @@ def test_no_space_handler_without_panel(kw: dict) -> None:
     page = _page(**kw)
     assert "spaceIsTransport" not in page
     assert "keydown" not in page
+
+
+# -- track tree drawer, slice R1 (docs/track-tree-design.md §3, §6) -----------------------
+
+
+def test_panel_has_track_drawer_not_tray() -> None:
+    page = _page(editable=True, write_token=TOKEN, song_path="song.songml", mixroom=True)
+    assert 'class="mix-drawer"' in page and 'class="mix-tree"' in page
+    assert 'class="mix-toggle" aria-expanded="false" aria-label="Tracks">&#9776; Tracks<' in page
+    # The tray and its tiles are gone, and so is the tray's persisted open state.
+    for gone in ("mix-tray", "mix-grid", "mix-tile", "KEY_EXPANDED"):
+        assert gone not in page
+    assert "localStorage.removeItem('songml.mix.expanded')" in page
+    # The tree comes from the parent index, and the drawer's state is never persisted.
+    assert "t.group" in page and "t.grouped" not in page
+    assert "var KEY_TREE = 'songml.mix.tree.v1';" in page
+    # Rows wrap full names: no line clamp anywhere.
+    assert "line-clamp" not in page
+
+
+def test_drawer_auto_hide_rules_present() -> None:
+    page = _page(editable=True, write_token=TOKEN, song_path="song.songml", mixroom=True)
+    assert "var IDLE_MS = 10000" in page
+    assert "setDrawer(false);  // Les has set his mutes" in page  # Play closes it
+    assert "if (e.key === 'Escape' && drawerOpen) setDrawer(false);" in page
+    assert "if (drawerOpen && editOpen()) setDrawer(false);" in page
+    # A chart tap that closes the drawer is swallowed before tap-a-bar sees it.
+    assert "swallowClick = true;" in page
+
+
+@pytest.mark.parametrize(
+    "kw",
+    [
+        {"editable": True, "write_token": TOKEN, "song_path": "song.songml"},
+        {"editable": False, "write_token": None, "song_path": "song.songml", "mixroom": True},
+    ],
+)
+def test_no_drawer_without_panel(kw: dict) -> None:
+    page = _page(**kw)
+    assert "mix-drawer" not in page and "songml.mix.tree" not in page
