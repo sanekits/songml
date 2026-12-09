@@ -1186,7 +1186,6 @@ _MIX_JS = """
     showAllBtn.hidden = !on;
     disarmShowAll();
     applyView();
-    armIdle();  // manage mode's longer idle time starts now (§6.2)
   }
 
   function disarmShowAll() {
@@ -1245,9 +1244,8 @@ _MIX_JS = """
     drawFoot(mute);
   }
 
-  // Auto-hide (§6.2): Play, a tap outside, IDLE_MS untouched, x, the toggle, Esc, the edit
-  // overlay opening, the tab going hidden. Manage mode lengthens the idle time to 30 s.
-  var IDLE_MS = 10000, MANAGE_IDLE_MS = 30000, idleTimer = 0;
+  // Auto-hide (§6.2): Play, a tap outside, x, the toggle, Esc, the edit overlay opening,
+  // the tab going hidden. No idle timer: the drawer stays open until one of those.
   var swallowClick = false;  // the chart tap that closed the drawer: it does nothing else
 
   function setDrawer(on) {
@@ -1256,27 +1254,11 @@ _MIX_JS = """
     drawer.classList.toggle('open', on);
     toggleBtn.classList.toggle('lit', on);
     toggleBtn.setAttribute('aria-expanded', on ? 'true' : 'false');
-    clearTimeout(idleTimer);
     if (!on && manage) setManage(false);  // closing leaves manage mode (§5.1)
-    if (on) {
-      tree.scrollTop = 0;
-      armIdle();
-    }
+    if (on) tree.scrollTop = 0;
     schedule(0);  // 4 Hz while the drawer is open
   }
 
-  function armIdle() {  // any touch in the drawer, or a command ending, restarts it
-    clearTimeout(idleTimer);
-    if (!drawerOpen) return;
-    idleTimer = setTimeout(function () {
-      if (busy) { armIdle(); return; }  // a command in flight counts as a touch
-      setDrawer(false);
-    }, manage ? MANAGE_IDLE_MS : IDLE_MS);
-  }
-
-  drawer.addEventListener('pointerdown', armIdle);
-  drawer.addEventListener('keydown', armIdle);
-  tree.addEventListener('scroll', armIdle, { passive: true });
   // Window capture runs before the page's own handlers (tap a bar, the brace drag).
   window.addEventListener('pointerdown', function (e) {
     swallowClick = false;
@@ -1415,7 +1397,6 @@ _MIX_JS = """
       busy = false;
       cmdGen++;
       if (btn) btn.classList.remove('busy');
-      armIdle();  // the drawer's 10 s count from the command's end (§6.2)
     }
     render();
     schedule(0);  // pick up the 4 Hz rate at once after Play
