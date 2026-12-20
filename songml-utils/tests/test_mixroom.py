@@ -509,11 +509,62 @@ def test_locate(rig: Rig) -> None:
     assert fake.position() == 16.5
 
 
-def test_locate_refused_while_playing(rig: Rig) -> None:
+def sets_since(fake: FakeAbletonOSC, n: int) -> int:
+    with fake.lock:
+        return sum(a == "/live/song/set/current_song_time" for a, _ in fake.received[n:])
+
+
+def test_locate_while_playing_lands_and_advances(rig: Rig) -> None:
+    """songml#41: a tap while playing seeks, and Live plays on from the tapped bar."""
     fake, layer = rig
     assert layer.play().ok
-    res = layer.locate(8)
-    assert res.status == "refused" and "while stopped" in res.reason
+    with fake.lock:
+        n = len(fake.received)
+    res = layer.locate(32)
+    assert res.ok, res.reason
+    assert res.state["playing"] is True
+    assert 32.0 <= res.state["beat"] < 33.0
+    time.sleep(0.1)
+    pos = fake.position()
+    assert 32.0 < pos < 34.0, f"Live is playing from beat {pos:.2f}, not on from 32"
+    assert sets_since(fake, n) == 1, "a locate that lands is sent once"
+    with fake.lock:
+        assert "/live/song/stop_playing" not in [a for a, _ in fake.received[n:]]
+
+
+def test_locate_while_playing_resends_dropped(rig: Rig) -> None:
+    fake, layer = rig
+    assert layer.play().ok
+    with fake.lock:
+        n = len(fake.received)
+    fake.drop_playing_locates = 2
+    res = layer.locate(32)
+    assert res.ok, res.reason
+    assert 32.0 <= fake.position() < 34.0
+    assert sets_since(fake, n) == 3, "two lost, the third lands"
+
+
+def test_locate_while_playing_unconfirmed_when_it_never_lands(rig: Rig) -> None:
+    fake, layer = rig
+    assert layer.play().ok
+    fake.ignore = {"/live/song/set/current_song_time"}
+    with fake.lock:
+        n = len(fake.received)
+    res = layer.locate(32)
+    assert res.status == "unconfirmed"
+    assert "Live is playing from beat" in res.reason and "not 32.00" in res.reason
+    assert res.state["playing"] is True and res.state["beat"] < 32.0
+    assert sets_since(fake, n) == 6, "re-sent on every try"
+
+
+def test_locate_while_playing_unconfirmed_when_transport_frozen(rig: Rig) -> None:
+    """A position that reads the target but never moves on is not a landed seek."""
+    fake, layer = rig
+    assert layer.play().ok
+    with fake.lock:
+        fake.song.tempo = 0.0  # the fake's transport stands still, Live still says playing
+    res = layer.locate(32)
+    assert res.status == "unconfirmed" and "isn't moving" in res.reason
 
 
 @pytest.mark.parametrize("beat", [-1, float("nan"), float("inf"), True, "8", None])

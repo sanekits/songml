@@ -202,9 +202,17 @@ def test_locate_refusals(served) -> None:
     for bad in [-1, "8", None, True]:
         status, body = post(cls, "/api/mix/locate", {"token": TOKEN, "beat": bad})
         assert (status, body["status"]) == (409, "refused"), bad
+
+
+
+def test_locate_while_playing(served) -> None:
+    """songml#41: the locate route seeks while playing too."""
+    fake, _, cls = served
     assert post(cls, "/api/mix/play", {"token": TOKEN})[0] == 200
-    status, body = post(cls, "/api/mix/locate", {"token": TOKEN, "beat": 4})
-    assert (status, body["error"]) == (409, "position is set while stopped")
+    status, body = post(cls, "/api/mix/locate", {"token": TOKEN, "beat": 32.0})
+    assert (status, body["ok"]) == (200, True), body
+    assert body["state"]["playing"] is True
+    assert fake.position() >= 32.0
 
 
 def test_mute_and_unmute(served) -> None:

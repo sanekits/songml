@@ -27,6 +27,9 @@ Shape:
   not that check (songml#39): while the transport is still starting Live reads a dropped
   locate back like a stopped one, then plays from its own start point (the insert
   marker). Play confirms only when a later read shows Live moving on from the target.
+* **Locate works stopped or playing** (songml#41). Stopped, it confirms when Live reads
+  the target back. Playing, the position is moving, so it uses Play's check: re-send the
+  locate until a read sees the target and a later one sees Live moving on from it.
 
 Positions are Live beats (quarter notes) throughout. Chart-bar arithmetic belongs to the
 page (design §6), never here.
@@ -537,7 +540,17 @@ class MixLayer:
 
     def _play_then_locate(self, target: float, tempo: float) -> CommandResult:
         self._send("/live/song/continue_playing")
-        reason = "Live is still stopped"
+        return self._locate_moving(target, tempo, "Live is still stopped")
+
+    def _locate_moving(self, target: float, tempo: float, stopped_reason: str) -> CommandResult:
+        """Send a locate and confirm Live is playing on from ``target``, re-sending it.
+
+        Play's check (#39), shared by a locate while playing (#41): a read near the target
+        is not proof, a second read must show the position moving on from it. A read that
+        shows Live elsewhere means the locate was dropped, and it is sent again.
+        ``stopped_reason`` is the reason given while Live reads stopped.
+        """
+        reason = stopped_reason
 
         def from_target(pos: float, sent: float) -> bool:
             reach = tempo / 60.0 * (self.clock() - sent) + PLAY_POSITION_SLACK
@@ -553,7 +566,7 @@ class MixLayer:
             if playing is None or pos_r is None:
                 return self._unconfirmed()
             if not playing[0]:
-                reason = "Live is still stopped"
+                reason = stopped_reason
                 continue
             pos = float(pos_r[0])
             if not from_target(pos, sent):
@@ -606,7 +619,14 @@ class MixLayer:
         if playing is None:
             return self._unreachable()
         if playing[0]:
-            return self._result("refused", "position is set while stopped")
+            # A seek while playing (Les, 2026-12-20, #41). The position is moving, so the
+            # check is Play's: seen at the target, then moving on from it.
+            tempo_r = self._query("/live/song/get/tempo")
+            if tempo_r is None:
+                return self._unreachable()
+            return self._locate_moving(
+                float(beat), float(tempo_r[0]), "Live stopped during the locate"
+            )
         self._send("/live/song/set/current_song_time", [float(beat)])
         reason = ""
         for attempt in range(PLAY_LOCATE_TRIES):

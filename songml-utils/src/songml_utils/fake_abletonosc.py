@@ -26,7 +26,9 @@ things the M0 spike found on the real rig (sanekits/songml#14, 2026-11-22):
 Faults for tests: ``silent`` (receive but never answer), ``ignore`` (addresses whose
 *effects and replies* are dropped), and ``reply_delay`` (seconds added before each reply).
 ``stale_loop_reads`` makes the next N reads of a loop property after its set return the
-old value (AbletonOSC answers a same-tick read before the write lands). ``int_mutes`` answers ``track/get/mute`` with int 0/1 instead of T/F, which real
+old value (AbletonOSC answers a same-tick read before the write lands).
+``drop_playing_locates`` loses the next N ``set/current_song_time`` sent while the
+transport runs (songml#41: the locate-while-playing re-send). ``int_mutes`` answers ``track/get/mute`` with int 0/1 instead of T/F, which real
 AbletonOSC may do.
 """
 
@@ -104,6 +106,8 @@ class FakeAbletonOSC:
         self._stale: dict[str, tuple[OSCArg, int]] = {}  # loop prop -> (old value, reads left)
         # Seconds after continue/start_playing during which a locate is dropped (rig M2).
         self.start_latency = 0.0
+        # The next N locates sent while the transport runs are lost (songml#41 fault).
+        self.drop_playing_locates = 0
         self.dead_reason: str | None = None
         self.received: list[tuple[str, list[OSCArg]]] = []
         self._sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
@@ -205,6 +209,9 @@ class FakeAbletonOSC:
                 # Rig M2: the transport isn't running yet. The locate reads back like a
                 # stopped one and is lost when the transport starts (songml#39).
                 s.stopped_time = beat
+                return []
+            if s.playing and self.drop_playing_locates:
+                self.drop_playing_locates -= 1  # lost: Live plays on where it was
                 return []
             if s.playing:
                 s.play_base = beat
