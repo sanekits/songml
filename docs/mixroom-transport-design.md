@@ -383,7 +383,7 @@ response carries the resulting state:
 |---|---|---|---|
 | `POST /api/mix/play` | **play-then-locate** (M0 row 3, §1): reads the stopped `current_song_time` (the position the panel shows), mutes every unmuted track, then `continue_playing` + `set/current_song_time <that position>`, re-sending the locate until confirmed (§1), then restores exactly those mutes | refused if a fresh `is_playing` read is true: **never retrigger while playing** (Les's rule, 2026-10-31) | `is_playing`, and two `current_song_time` reads 50 ms apart, both within the beats Live can have played since the burst (+¼ beat) of the target, the second later than the first (#39) |
 | `POST /api/mix/stop` | `stop_playing` | refused if already stopped, so the API never issues Live's second-stop "return to start" by accident | `is_playing`, `current_song_time` |
-| `POST /api/mix/locate {beat}` | `set/current_song_time beat` | refused while playing (position is set while stopped); `beat ≥ 0` | `current_song_time` |
+| `POST /api/mix/locate {beat}` | `set/current_song_time beat`; while playing, re-sent until confirmed, as Play's locate is | `beat ≥ 0`. Was refused while playing until Les's overrule, 2026-12-20 (#41) | stopped: `current_song_time` at the target. Playing: Play's check (#39), two `current_song_time` reads 50 ms apart, near the target and the second later |
 | `POST /api/mix/mute {index, name, mute}` | `track/set/mute index 0/1` | refused if the track at `index` no longer has `name` (the page is stale after a set change) | that track's `mute` |
 
 The re-read waits up to 400 ms, about 3 Live ticks. If it times out, the

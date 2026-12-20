@@ -752,9 +752,10 @@ _MIX_JS = """
   }
 
   // -- Slice T3: tap a bar (design §5) ----------------------------------------------------
-  // Stopped only. The tapped bar gets a pending outline at once; the stopped outline then
-  // lands where Live reports, from the locate's re-read. The page never shows a position
-  // it only asked for.
+  // Stopped or playing (Les, 2026-12-20, #41). The tapped bar gets a pending outline at
+  // once; the playhead then lands where Live reports, from the locate's re-read: the
+  // stopped outline, or the playing fill moving on from there. The page never shows a
+  // position it only asked for.
   var pend = document.createElement('div');
   pend.id = 'songml-tap-pending';
   pend.hidden = true;
@@ -762,13 +763,12 @@ _MIX_JS = """
   var pendIdx = null;   // chartBars index awaiting the locate's re-read
   var downAt = null;    // where the last press went down, to tell a tap from a drag
 
-  function tapState() {  // '' when a tap may locate, 'playing', or 'off' (ignored)
+  function tapState() {  // '' when a tap may locate, or 'off' (ignored)
     var s = state;
     if (!s || s.live !== 'ok' || busy || editOpen() || !chartBars.length || syncReason(s)) {
       return 'off';
     }
-    if (s.playing === true) return 'playing';
-    return s.playing === false ? '' : 'off';
+    return s.playing === true || s.playing === false ? '' : 'off';
   }
 
   function barAt(e) {  // chartBars index under a tap: its strip, then the bar's column
@@ -788,9 +788,9 @@ _MIX_JS = """
     var moved = downAt && Math.abs(e.clientX - downAt.x) + Math.abs(e.clientY - downAt.y) > 10;
     downAt = null;
     if (idx < 0 || moved) return;  // a drag isn't a tap (§5.1)
-    var st = tapState();
-    if (st === 'playing') { flash('stop first to move the playhead', 2000); return; }
-    if (st || chartBars[idx].beat < 0) return;  // before Live's bar 1 under Live-Bar-1:
+    if (tapState() || chartBars[idx].beat < 0) return;  // < 0: before Live's bar 1
+    // A tap while playing says where Les is looking: follow resumes, as Play does (§4.2).
+    if (state.playing === true) setPaused(false);
     pendIdx = idx;
     cover(pend, idx);
     await command('locate', { beat: chartBars[idx].beat });
@@ -1316,10 +1316,11 @@ _MIX_JS = """
     var stopped = up && s.playing === false, playing = up && s.playing === true;
     playBtn.disabled = busy || !stopped;
     stopBtn.disabled = busy || !playing;
-    var bar = curBar(s);
-    homeBtn.disabled = busy || !stopped;
-    prevBtn.disabled = busy || !stopped || bar === null || s.beat <= 0;
-    nextBtn.disabled = busy || !stopped || bar === null;
+    // The position buttons locate stopped or playing, as a tap does (#41).
+    var bar = curBar(s), known = stopped || playing;
+    homeBtn.disabled = busy || !known;
+    prevBtn.disabled = busy || !known || bar === null || s.beat <= 0;
+    nextBtn.disabled = busy || !known || bar === null;
     if (s.tracks_rev !== renderedRev) {
       buildTree(s.tracks);
       renderedRev = s.tracks_rev;
@@ -1410,6 +1411,10 @@ _MIX_JS = """
     wantPlace = false;
   }
 
+  function beatNow() {  // Live's position now: dead-reckoned from the anchor while playing
+    return anchor && anchor.playing ? estimate(performance.now()) : state.beat;
+  }
+
   function locateBar(bar, btn) {  // bar is a 1-based Live bar
     var len = barLen(state);
     if (len === null) return;
@@ -1471,12 +1476,21 @@ _MIX_JS = """
   }, true);
   homeBtn.addEventListener('click', function () { panelLocate(0, homeBtn); });
   prevBtn.addEventListener('click', function () {
-    // From mid-bar, back to this bar's start; from a bar start, the previous bar.
-    var len = barLen(state), bar = curBar(state);
-    var atStart = Math.abs(state.beat - (bar - 1) * len) < 1e-3;
+    // From mid-bar, back to this bar's start; from a bar start, the previous bar. While
+    // playing the position has moved on before a press lands, so "a bar start" is its
+    // first beat: repeated presses keep stepping back (#41).
+    var len = barLen(state), beat = beatNow();
+    if (len === null) return;
+    var bar = Math.floor(beat / len + 1e-6) + 1;
+    var grace = state.playing === true ? 1 : 1e-3;
+    var atStart = Math.abs(beat - (bar - 1) * len) < grace;
     locateBar(Math.max(1, atStart ? bar - 1 : bar), prevBtn);
   });
-  nextBtn.addEventListener('click', function () { locateBar(curBar(state) + 1, nextBtn); });
+  nextBtn.addEventListener('click', function () {
+    var len = barLen(state);
+    if (len === null) return;
+    locateBar(Math.floor(beatNow() / len + 1e-6) + 2, nextBtn);
+  });
   document.addEventListener('visibilitychange', function () {
     if (document.hidden) { setDrawer(false); clearTimeout(pollTimer); } else schedule(0);
   });

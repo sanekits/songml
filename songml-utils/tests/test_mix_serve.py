@@ -204,7 +204,6 @@ def test_locate_refusals(served) -> None:
         assert (status, body["status"]) == (409, "refused"), bad
 
 
-
 def test_locate_while_playing(served) -> None:
     """songml#41: the locate route seeks while playing too."""
     fake, _, cls = served
@@ -473,6 +472,20 @@ def test_panel_l_key_arms_set_loop() -> None:
     handler = page.split("if (!panelKey(e, 'l')")[1].split("}, true);")[0]
     assert "if (e.repeat) return;" in handler
     assert handler.index("e.repeat") < handler.index("braceBtn.click()")
+
+
+def test_tap_and_position_buttons_locate_while_playing() -> None:
+    # Les overruled stopped-only (2026-12-20, #41): no flash, no 'playing' tap state, and
+    # the position buttons are enabled whenever Live's transport state is known.
+    page = _page(editable=True, write_token=TOKEN, song_path="song.songml", mixroom=True)
+    assert "stop first" not in page
+    assert "'playing'" not in page.split("function tapState()")[1].split("function barAt")[0]
+    for btn in ("homeBtn", "prevBtn", "nextBtn"):
+        assert f"{btn}.disabled = busy || !known" in page
+    # Prev/next work from the dead-reckoned position while playing, with a one-beat grace
+    # so repeated Prev presses keep stepping back.
+    assert "var grace = state.playing === true ? 1 : 1e-3;" in page
+    assert "locateBar(Math.floor(beatNow() / len + 1e-6) + 2, nextBtn);" in page
 
 
 def test_space_is_not_a_scroll_key() -> None:
