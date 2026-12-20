@@ -43,8 +43,9 @@ The design in one paragraph:
 - **Auto-scroll follows only while playing, and a manual scroll pauses
   it.** It resumes when Les presses Play, taps the strip's Follow
   button, or the playhead catches up with what he scrolled to.
-- **Tap a bar works only while stopped**, the same guard the position
-  buttons already have. **[Les]**
+- **Tap a bar works stopped or playing.** It was stopped-only **[Les]**
+  until Les overruled that at the rig on 2026-12-20 (#41, §5.1). The
+  position buttons follow it.
 - **Build after #13 (#19) lands**, in three slices, each shippable on its
   own (§7).
 
@@ -311,14 +312,47 @@ covers:
 
 ### 5.1 Behaviour
 
-- **Stopped only [Les].** A tap while playing does nothing to the
-  transport. The strip flashes `stop first to move the playhead` for
-  2 s. This matches the position buttons and `/api/mix/locate`'s
-  stopped-only guard. It also means a stray touch during a take can't
-  move the backing track. The alternative, a jump while playing, needs
-  an API change (locate is refused while playing), and a jump played
-  through the speakers is exactly what the Play burst's mutes exist to
-  hide. I'd add it only if Les asks for it after using stopped-only.
+- **Stopped or playing [Les, 2026-12-20, #41].** A tap while playing
+  seeks: Live jumps to the tapped bar and plays on from there.
+- **Les's overrule (2026-12-20, #41).** The design as adopted made taps
+  stopped-only **[Les]**: a tap while playing did nothing to the
+  transport and the strip flashed `stop first to move the playhead` for
+  2 s. The reasons were that it matched the position buttons and
+  `/api/mix/locate`'s stopped-only guard; that a stray touch during a
+  take couldn't move the backing track; and that a jump while playing
+  needed an API change and is heard through the speakers. This section
+  closed with "I'd add it only if Les asks for it after using
+  stopped-only". Les used it at the rig and asked: having to stop the
+  transport before tapping a bar is clumsy, and it isn't clear why it
+  would be necessary. What changed:
+  - **Mix layer.** `locate` accepts the playing state. A playing
+    position moves, so it can't confirm on "Live reads the target". It
+    uses Play's check (transport design, #39): a read within the beats
+    Live can have played since the locate (+¼ beat) of the target, then
+    a second read 50 ms later that is later still. A read that shows
+    Live elsewhere means the locate was dropped, and it's re-sent, up
+    to 6 tries. If it never lands the answer is `no confirmation from
+    Live: Live is playing from beat X, not Y` (or `… its transport isn't
+    moving`, or `Live stopped during the locate`). The stopped path is
+    unchanged.
+  - **The flash is gone.** The pending outline is the tap's feedback in
+    both states; when playing, the playing fill takes over from the
+    position Live reports. A tap while playing also resumes a paused
+    follow (§4.2): Les is looking at the bar he tapped.
+  - **The position buttons follow** (`|◀ 1.1`, `◀ bar`, `bar ▶`): they
+    share `/api/mix/locate`, and matching them was the first reason for
+    stopped-only. While playing they work from the dead-reckoned
+    position (§3.1), and `◀ bar` counts the first beat of a bar as its
+    start, so pressing it again steps back a bar instead of returning
+    to the start of a bar the transport has already moved into.
+  - **Stray touches:** a tap is still a release without a drag (below),
+    so scrolling the chart by touch never seeks. The jump is audible,
+    as a click in Live's arrangement while playing is; the seek is
+    deliberate, so it isn't muted the way Play's start burst is.
+  - **Close to the target:** if Live is already within the window just
+    past the tapped bar's start (a tap on the bar it has only just
+    entered), a dropped locate is indistinguishable from a landed one.
+    Live is where it was asked to be either way.
 - **Target:** the start of the tapped bar, `data-beat` of its `.bar-num`
   cell, through `POST /api/mix/locate {beat}`. Within-bar beat taps
   aren't offered: at chart scale a bar is roughly a fingertip wide.
@@ -340,9 +374,9 @@ covers:
   panel's buttons do. The page never shows a position it only asked for.
 - **Disabled** (taps ignored and the cursor isn't a pointer) when the
   panel isn't shown (no token or no `--mixroom`), sync is off, Live is
-  unreachable, a command is in flight, the edit overlay is open, or the
-  bar's `data-beat` is negative (a bar before Live's bar 1 under
-  `Live-Bar-1:`).
+  unreachable or its transport state unknown, a command is in flight,
+  the edit overlay is open, or the bar's `data-beat` is negative (a bar
+  before Live's bar 1 under `Live-Bar-1:`).
 
 ### 5.2 Touch targets
 
@@ -355,9 +389,10 @@ slice T3 confirms it on the actual panel. **[rig]**
 
 A locate from a tap needs no scroll: the bar is already in view. A
 locate from the panel's `◀ bar` / `bar ▶` / `|◀ 1.1` buttons that moves
-the stopped playhead out of the visible region brings its row into view
-using the §4.3 placement. That's the one case where the page scrolls
-while stopped, and it's caused by Les's own press.
+the playhead out of the visible region brings its row into view using
+the §4.3 placement, stopped or playing (since #41). That's the one case
+where the page scrolls while stopped, and it's caused by Les's own
+press.
 
 ## 6. What changes where
 
@@ -394,7 +429,9 @@ reviewed now.
 ## 8. Decisions for Les
 
 1. **Tap a bar:** stopped only (recommended, §5.1), or also while
-   playing (needs an API change).
+   playing (needs an API change). *Les chose stopped only, then
+   overruled it on 2026-12-20 after using it (#41): taps and the
+   position buttons now locate while playing too (§5.1).*
 2. **Auto-scroll and manual scroll:** pause on your swipe and resume on
    Follow, Play or catch-up (recommended, §4.2), or always snap back.
 3. **Bar mapping:** chart bar *n* = Live bar *n*, with an optional
