@@ -587,8 +587,8 @@ def _notes_page(song_path: str = "song.songml") -> str:
 
 def test_bar_menu_offers_notes() -> None:
     page = _notes_page()
-    # The page's own menu on contextmenu (right-click and the touch long-press), never the
-    # browser's on a bar; Notes is a real menu item.
+    # The page's own menu on contextmenu (a right-click), never the browser's on a bar;
+    # Notes is a real menu item.
     assert "document.addEventListener('contextmenu', function (e) {" in page
     handler = page.split("document.addEventListener('contextmenu'")[1].split("});")[0]
     assert handler.index("e.preventDefault();") < handler.index("openMenu(")
@@ -603,7 +603,14 @@ def test_bar_menu_conflict_guards() -> None:
     assert "if (braceArmed || braceFrom !== null) return;" in handler
     assert "if (swallowClick) return;" in handler
     assert "if (editOpen()) return;" in handler
-    # A long-press (or the press that closes the menu) never locates.
+    # No long-press support (#47): opening the menu swallows no click; a right-click
+    # sends none.
+    assert "menuPress" not in handler
+    # The chart press that closes the menu does nothing else: it never locates.
+    close = page.split("window.addEventListener('pointerdown', function (e) {\n    menuPress")[1]
+    close = close.split("}, true);")[0]
+    assert "closeMenu();" in close
+    assert "if (t && t.closest('.song .strip') && !braceArmed) menuPress = true;" in close
     assert "if (menuPress) { menuPress = false; return; }" in page
     tap = page.split("async function onTap(e) {")[1]
     assert tap.index("menuPress") < tap.index("braceArmed")
