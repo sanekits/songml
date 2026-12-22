@@ -24,6 +24,7 @@ from .html_exporter import _CSS, to_html_string
 from .midi_exporter import export_midi
 from .mixroom import CommandResult, MixLayer
 from .parser import ParseError, parse_songml
+from .tempo_bridge import StudioLink, TempoBridge, parse_studio, reply_bind_for
 
 _INDEX_CSS = (
     _CSS
@@ -737,6 +738,15 @@ def main() -> int:
             "and hold its reply port 127.0.0.1:11001. Requires SONGML_WRITE_TOKEN"
         ),
     )
+    parser.add_argument(
+        "--studio",
+        metavar="HOST[:PORT]",
+        help=(
+            "Run the tempo bridge (needs --mixroom): when the mixroom tempo changes, set "
+            "the studio Live's tempo over its AbletonOSC at HOST:PORT (default port 11000) "
+            "once and confirm it. Replies come back on this host's address for HOST, :11001"
+        ),
+    )
     args = parser.parse_args()
 
     if args.reload:
@@ -759,6 +769,21 @@ def main() -> int:
         )
         return 1
     mix = MixLayer() if args.mixroom else None
+    bridge: TempoBridge | None = None
+    if args.studio is not None:
+        if mix is None:
+            print(
+                "Error: --studio needs --mixroom (the bridge reads the mixroom tempo)",
+                file=sys.stderr,
+            )
+            return 1
+        try:
+            studio = parse_studio(args.studio)
+            reply_bind = reply_bind_for(studio)
+        except (ValueError, OSError) as e:
+            print(f"Error: --studio {args.studio}: {e}", file=sys.stderr)
+            return 1
+        bridge = TempoBridge(mix, StudioLink(live=studio, bind=reply_bind))
     if args.display_root is not None and not args.display_root.strip():
         print("Error: --display-root is empty", file=sys.stderr)
         return 1
@@ -793,7 +818,11 @@ def main() -> int:
             # Raises MixroomPortTaken (a SystemExit naming port and holder) if 11001
             # is held: songml-serve never runs without the mix layer it was asked for.
             mix.start()
+            if bridge is not None:
+                # Raises StudioPortTaken the same way for the studio reply port.
+                bridge.start()
         except BaseException:
+            mix.close()
             server.server_close()
             raise
 
@@ -811,6 +840,15 @@ def main() -> int:
             else "disabled (--mixroom to enable)"
         )
     )
+    print(
+        "Tempo bridge:   "
+        + (
+            f"mixroom -> studio {bridge.studio.live[0]}:{bridge.studio.live[1]} "
+            f"(replies on {bridge.studio.bind[0]}:{bridge.studio.bind[1]}), push on change"
+            if bridge is not None
+            else "disabled (--studio to enable)"
+        )
+    )
     print("Press Ctrl+C to stop.")
     try:
         server.serve_forever()
@@ -818,6 +856,8 @@ def main() -> int:
         print("\nShutting down.")
     finally:
         server.server_close()
+        if bridge is not None:
+            bridge.close()
         if mix is not None:
             mix.close()
     return 0

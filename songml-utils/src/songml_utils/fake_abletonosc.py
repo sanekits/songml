@@ -26,7 +26,8 @@ things the M0 spike found on the real rig (sanekits/songml#14, 2026-11-22):
 Faults for tests: ``silent`` (receive but never answer), ``ignore`` (addresses whose
 *effects and replies* are dropped), and ``reply_delay`` (seconds added before each reply).
 ``stale_loop_reads`` makes the next N reads of a loop property after its set return the
-old value (AbletonOSC answers a same-tick read before the write lands).
+old value (AbletonOSC answers a same-tick read before the write lands); ``stale_tempo_reads``
+does the same for ``set/tempo`` (the studio end of the tempo bridge, songml#45).
 ``drop_playing_locates`` loses the next N ``set/current_song_time`` sent while the
 transport runs (songml#41: the locate-while-playing re-send). ``int_mutes`` answers ``track/get/mute`` with int 0/1 instead of T/F, which real
 AbletonOSC may do.
@@ -103,7 +104,8 @@ class FakeAbletonOSC:
         self.reply_delay = 0.0
         self.int_mutes = False
         self.stale_loop_reads = 0
-        self._stale: dict[str, tuple[OSCArg, int]] = {}  # loop prop -> (old value, reads left)
+        self.stale_tempo_reads = 0
+        self._stale: dict[str, tuple[OSCArg, int]] = {}  # prop -> (old value, reads left)
         # Seconds after continue/start_playing during which a locate is dropped (rig M2).
         self.start_latency = 0.0
         # The next N locates sent while the transport runs are lost (songml#41 fault).
@@ -230,6 +232,11 @@ class FakeAbletonOSC:
                 self._stale[prop] = (old, self.stale_loop_reads)
             # Live's loop is a bool; an int 0/1 sets it too.
             setattr(s, prop, bool(args[0]) if prop == "loop" else float(args[0]))
+            return []
+        if address == "/live/song/set/tempo":
+            if self.stale_tempo_reads:
+                self._stale["tempo"] = (float(s.tempo), self.stale_tempo_reads)
+            s.tempo = float(args[0])
             return []
         if address == "/live/song/get/track_data":
             lo, hi, *props = args
