@@ -770,6 +770,7 @@ def main() -> int:
         return 1
     mix = MixLayer() if args.mixroom else None
     bridge: TempoBridge | None = None
+    bridge_off = "disabled (--studio to enable)"
     if args.studio is not None:
         if mix is None:
             print(
@@ -779,11 +780,23 @@ def main() -> int:
             return 1
         try:
             studio = parse_studio(args.studio)
-            reply_bind = reply_bind_for(studio)
-        except (ValueError, OSError) as e:
+        except ValueError as e:
             print(f"Error: --studio {args.studio}: {e}", file=sys.stderr)
             return 1
-        bridge = TempoBridge(mix, StudioLink(live=studio, bind=reply_bind))
+        try:
+            reply_bind = reply_bind_for(studio)
+        except OSError as e:
+            # No route to the studio (LAN not up, subnet unreachable) is a network
+            # condition, not a misconfiguration: the panel still serves (#45, PR #46
+            # review). The bridge stays off until a restart finds the route, and the
+            # banner and stderr both say so.
+            bridge_off = (
+                f"DISABLED: no route to studio {studio[0]}:{studio[1]} at startup ({e}); "
+                "restart songml-serve to retry"
+            )
+            print(f"songml-serve: tempo bridge {bridge_off}", file=sys.stderr)
+        else:
+            bridge = TempoBridge(mix, StudioLink(live=studio, bind=reply_bind))
     if args.display_root is not None and not args.display_root.strip():
         print("Error: --display-root is empty", file=sys.stderr)
         return 1
@@ -846,7 +859,7 @@ def main() -> int:
             f"mixroom -> studio {bridge.studio.live[0]}:{bridge.studio.live[1]} "
             f"(replies on {bridge.studio.bind[0]}:{bridge.studio.bind[1]}), push on change"
             if bridge is not None
-            else "disabled (--studio to enable)"
+            else bridge_off
         )
     )
     print("Press Ctrl+C to stop.")

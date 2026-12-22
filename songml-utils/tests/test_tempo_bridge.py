@@ -7,6 +7,7 @@ bridge polls. One test runs the bridge's own thread.
 
 from __future__ import annotations
 
+import errno
 import socket
 from collections.abc import Iterator
 from dataclasses import dataclass
@@ -260,7 +261,7 @@ def test_parse_studio_rejects(spec: str) -> None:
 # -- songml-serve --studio -----------------------------------------------------------------
 
 
-def _run_main(argv: list[str]):
+def _run_main(argv: list[str], bridge_start_error: BaseException | None = None):
     with (
         patch("songml_utils.web_server.ThreadingHTTPServer") as srv_cls,
         patch("songml_utils.web_server.MixLayer") as mix_cls,
@@ -277,6 +278,8 @@ def _run_main(argv: list[str]):
         order: list[str] = []
         bridge.close.side_effect = lambda: order.append("bridge")
         mix.close.side_effect = lambda: order.append("mix")
+        if bridge_start_error is not None:
+            bridge.start.side_effect = bridge_start_error
         rc = main()
         return rc, mix_cls, bridge_cls, order
 
@@ -309,6 +312,38 @@ def test_main_studio_starts_bridge_and_closes_it_before_the_layer(tmp_path, caps
     bridge_cls.return_value.start.assert_called_once()
     assert order == ["bridge", "mix"]  # no bridge read left in flight on the mix socket
     assert "Tempo bridge:   mixroom -> studio 127.0.0.1:11000" in capsys.readouterr().out
+
+
+def test_main_studio_unroutable_still_serves_and_says_why(tmp_path, capsys) -> None:
+    # No route to the studio at startup is a network condition: the panel serves,
+    # the bridge is off, and both the banner and stderr say so and why (PR #46 review).
+    with patch(
+        "songml_utils.web_server.reply_bind_for",
+        side_effect=OSError(errno.ENETUNREACH, "Network is unreachable"),
+    ):
+        rc, mix_cls, bridge_cls, order = _run_main(
+            ["--root", str(tmp_path), "--mixroom", "--studio", "192.0.2.7"]
+        )
+    assert rc == 0
+    bridge_cls.assert_not_called()
+    mix_cls.return_value.start.assert_called_once()
+    assert order == ["mix"]
+    out, err = capsys.readouterr()
+    assert "tempo bridge DISABLED: no route to studio 192.0.2.7:11000" in err
+    assert "Network is unreachable" in err
+    assert "restart songml-serve to retry" in err
+    assert "Tempo bridge:   DISABLED: no route to studio 192.0.2.7:11000" in out
+    assert "SongML server:" in out  # the panel serves
+
+
+def test_main_studio_port_taken_still_exits_loudly(tmp_path) -> None:
+    # A held reply port on this host is local misconfiguration: still a loud exit.
+    taken = StudioPortTaken(("127.0.0.1", REPLY_PORT), "pid 4242 (squatter)")
+    with pytest.raises(StudioPortTaken):
+        _run_main(
+            ["--root", str(tmp_path), "--mixroom", "--studio", "127.0.0.1"],
+            bridge_start_error=taken,
+        )
 
 
 def test_main_without_studio_has_no_bridge(tmp_path, capsys) -> None:
