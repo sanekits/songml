@@ -469,6 +469,15 @@ class MixLayer:
                 )
         return self.snapshot()
 
+    def read_tempo(self) -> float | None:
+        """One fresh tempo read, without counting as a watch. None if Live doesn't answer.
+
+        The tempo bridge (``tempo_bridge.py``, songml#45) calls this on its own clock: it
+        must see mixroom tempo changes while no panel is open, when the poll loop idles.
+        """
+        reply = self._query("/live/song/get/tempo")
+        return float(reply[0]) if reply else None
+
     # -- commands ------------------------------------------------------------------
 
     def _result(self, status: Status, reason: str | None = None) -> CommandResult:
