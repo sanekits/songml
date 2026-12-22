@@ -828,7 +828,7 @@ _MIX_JS = """
   }
 
   async function onTap(e) {
-    if (menuPress) { menuPress = false; return; }  // a long-press menu or its closing press
+    if (menuPress) { menuPress = false; return; }  // the press that closed the bar menu
     if (braceArmed || braceEnded) { braceEnded = false; return; }  // a brace drag, not a tap
     var idx = barAt(e);
     var moved = downAt && Math.abs(e.clientX - downAt.x) + Math.abs(e.clientY - downAt.y) > 10;
@@ -1340,10 +1340,10 @@ _MIX_JS = """
   showAllBtn.addEventListener('click', onShowAll);
 
   // -- Bar notes (songml#43) ------------------------------------------------------------
-  // A right-click on a bar (or the touchscreen's long-press, which fires the same
-  // contextmenu event) opens the page's own bar menu; Notes opens the editor pane. Notes
-  // live in one localStorage store for every song: per song path, then per chart bar
-  // number. A bar with a note gets an indicator after its number and time; hovering it
+  // A right-click on a bar opens the page's own bar menu; Notes opens the editor pane.
+  // Notes are a mouse-and-keyboard activity: no touch gesture opens the menu (Les, #47).
+  // Notes live in one localStorage store for every song: per song path, then per chart
+  // bar number. A bar with a note gets an indicator after its number and time; hovering it
   // shows the note, a tap or click opens the editor. Renaming a song orphans its notes,
   // and editing a chart so bars shift leaves notes on their old bar numbers (accepted, as
   // with the tree's hide store). Notes need neither Live nor bar sync.
@@ -1357,7 +1357,7 @@ _MIX_JS = """
     document.querySelectorAll('.song .bar-num[data-bar]'), function (el) {
       return { bar: el.dataset.bar, el: el, strip: el.closest('.strip'), ind: null };
     });
-  var menuPress = false;     // this press opened or closed the bar menu: no tap-a-bar
+  var menuPress = false;     // this chart press closed the bar menu: no tap-a-bar
   var menuBar = null;        // the bar number the menu is for
   var noteBar = null;        // the bar number the editor is for, while it's open
   var noteOpened = '';       // the note's text when the editor opened
@@ -1445,7 +1445,8 @@ _MIX_JS = """
       if (e.pointerType === 'mouse') hideTipSoon();
     });
     ind.addEventListener('click', function (e) {
-      // A brace drag's release or a menu press: those handlers own this click.
+      // A brace drag's release, or the press that closed the bar menu: those handlers
+      // own this click.
       if (braceArmed || braceEnded || menuPress) return;
       e.stopPropagation();  // a tap on the indicator opens the note; it doesn't locate
       hideTip();
@@ -1555,7 +1556,6 @@ _MIX_JS = """
     var b = noteBarAt(e);
     if (!b) return;           // off the bars: the browser's own menu, as before
     e.preventDefault();       // on a bar: never the browser's menu
-    menuPress = true;         // a long-press may still send a click: it mustn't locate
     if (editOpen()) return;   // the edit overlay covers the chart
     if (braceArmed || braceFrom !== null) return;  // armed Set loop owns the sheet
     if (swallowClick) return; // this press closed the track drawer: close only (§3.3)
