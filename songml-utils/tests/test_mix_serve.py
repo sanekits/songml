@@ -576,3 +576,108 @@ def test_hide_store_failures_are_loud() -> None:
     assert "'saved hide list unreadable'" in page
     assert "if (storeLocked) return;" in page  # never overwrites an unreadable value itself
     assert "try/catch" not in page and "catch (e) { }" not in page
+
+
+# -- bar notes (#43) ------------------------------------------------------------------------
+
+
+def _notes_page(song_path: str = "song.songml") -> str:
+    return _page(editable=True, write_token=TOKEN, song_path=song_path, mixroom=True)
+
+
+def test_bar_menu_offers_notes() -> None:
+    page = _notes_page()
+    # The page's own menu on contextmenu (right-click and the touch long-press), never the
+    # browser's on a bar; Notes is a real menu item.
+    assert "document.addEventListener('contextmenu', function (e) {" in page
+    handler = page.split("document.addEventListener('contextmenu'")[1].split("});")[0]
+    assert handler.index("e.preventDefault();") < handler.index("openMenu(")
+    assert "menu.setAttribute('role', 'menu');" in page
+    assert 'role="menuitem" class="bm-notes">Notes\u2026</button>' in page
+
+
+def test_bar_menu_conflict_guards() -> None:
+    page = _notes_page()
+    handler = page.split("document.addEventListener('contextmenu'")[1].split("});")[0]
+    # Armed Set loop owns the sheet; a press that closed the drawer only closes it.
+    assert "if (braceArmed || braceFrom !== null) return;" in handler
+    assert "if (swallowClick) return;" in handler
+    assert "if (editOpen()) return;" in handler
+    # A long-press (or the press that closes the menu) never locates.
+    assert "if (menuPress) { menuPress = false; return; }" in page
+    tap = page.split("async function onTap(e) {")[1]
+    assert tap.index("menuPress") < tap.index("braceArmed")
+    # Arming Set loop closes the menu.
+    assert "if (on) closeMenu();" in page
+
+
+def test_note_editor_is_typing_for_transport_keys() -> None:
+    page = _notes_page()
+    assert "if (t && t.closest('#songml-note-pane')) return false;" in page
+    key = page.split("function panelKey(e, key)")[1].split("function spaceIsTransport")[0]
+    assert "#songml-note-pane" in key
+    # Scrolling the editor, tip or menu doesn't pause follow.
+    assert "e.target.closest('#songml-note-pane, #songml-note-tip, #songml-bar-menu')" in page
+
+
+def test_note_save_clear_and_cancel() -> None:
+    page = _notes_page()
+    assert "if (text.trim() === '') delete notes[noteBar]; else notes[noteBar] = text;" in page
+    assert "pane.querySelector('.np-cancel').addEventListener('click', closeNote);" in page
+    # A refused write keeps the pane open with the text.
+    assert "if (why) { paneMsg.textContent = why; return; }" in page
+    # Saving re-reads the store first, so another tab's notes survive.
+    save = page.split("function saveNote() {")[1].split("\n  }\n")[0]
+    assert save.index("loadNotes();") < save.index("writeNotes(next)")
+
+
+def test_notes_store_keyed_per_song_then_bar() -> None:
+    page = _notes_page("Set 1/My Song.songml")
+    assert "var KEY_NOTES = 'songml.notes.v1';" in page
+    assert 'var SONG_PATH = "Set 1/My Song.songml";' in page
+    assert "function songNotes() { return notesStore.songs[SONG_PATH] || {}; }" in page
+    # Chart bar numbers come from the bar cells' data-bar.
+    assert "document.querySelectorAll('.song .bar-num[data-bar]')" in page
+    assert 'data-bar="1"' in page
+
+
+def test_song_path_cannot_close_the_script() -> None:
+    page = _notes_page("x</script><b>.songml")
+    assert 'var SONG_PATH = "x<\\/script><b>.songml";' in page
+
+
+def test_notes_store_failures_are_loud() -> None:
+    page = _notes_page()
+    assert "'bar notes unavailable: browser storage unavailable'" in page
+    assert "'saved bar notes unreadable: not shown, not saved'" in page
+    # An unreadable value is left as it is; the confirmed menu item is the one way out.
+    assert "notesLocked = true;" in page
+    assert "menuReset.hidden = !notesLocked;" in page
+    assert "if (!window.confirm('The saved bar notes" in page
+    # The strip shows the standing problem after Live's own conditions.
+    assert "(statusMsg || syncMsg || notesProblem)" in page
+
+
+def test_note_indicator_and_tip() -> None:
+    page = _notes_page()
+    assert "ind.className = 'bar-note';" in page
+    assert "b.el.appendChild(ind);" in page  # after the bar number and time stamp
+    # The tip is for the mouse; touch taps the indicator, which opens the editor.
+    assert "if (e.pointerType === 'mouse') showTip(b);" in page
+    assert "tip.addEventListener('pointerenter', function () { clearTimeout(tipTimer); });" in page
+    assert "tip.addEventListener('pointerleave', hideTipSoon);" in page
+    click = page.split("ind.addEventListener('click'")[1].split("});")[0]
+    assert "if (braceArmed || braceEnded || menuPress) return;" in click
+    assert "e.stopPropagation();" in click and "openNote(b.bar);" in click
+
+
+@pytest.mark.parametrize(
+    "kw",
+    [
+        {"editable": True, "write_token": TOKEN, "song_path": "song.songml"},
+        {"editable": False, "write_token": None, "song_path": "song.songml", "mixroom": True},
+    ],
+)
+def test_no_notes_without_panel(kw: dict) -> None:
+    page = _page(**kw)
+    assert "songml.notes" not in page and "songml-bar-menu" not in page

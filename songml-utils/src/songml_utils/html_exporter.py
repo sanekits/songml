@@ -441,6 +441,46 @@ body.loop-off .song .bar-num.loop-in{
   background:repeating-linear-gradient(135deg,rgba(26,115,232,.35) 0 6px,transparent 6px 12px)}
 .song .bar-num.loop-pending{background:#fbbc04;color:#202124}
 body.loop-arm .song .strip{touch-action:none;cursor:crosshair}
+/* Bar notes (songml#43): the page's own bar menu, the note editor pane (a quarter of the
+   screen, over the chart's top, under the edit overlay), the indicator after a bar's
+   number and time, and its hover tip. The indicator keeps the bar-num line's height. */
+#songml-bar-menu{position:fixed;z-index:960;min-width:12em;background:#fff;color:#202124;
+  border:1px solid #9aa0a6;border-radius:6px;box-shadow:0 4px 14px rgba(0,0,0,.35);
+  padding:4px 0;font-size:16px;user-select:none;-webkit-user-select:none}
+#songml-bar-menu[hidden]{display:none}
+.bm-head{padding:4px 14px;color:#5f6368;font-size:13px;font-weight:700}
+.bm-prob{padding:4px 14px;color:#b06000;font-size:13px;max-width:22em}
+.bm-prob[hidden]{display:none}
+#songml-bar-menu button{display:block;width:100%;min-height:44px;padding:0 14px;border:none;
+  background:none;font:inherit;color:inherit;text-align:left;cursor:pointer}
+#songml-bar-menu button:hover:not(:disabled),#songml-bar-menu button:focus-visible{
+  background:#e8f0fe}
+#songml-bar-menu button:disabled{color:#9aa0a6;cursor:default}
+#songml-bar-menu button[hidden]{display:none}
+#songml-note-pane{position:fixed;z-index:950;top:0;left:50%;transform:translateX(-50%);
+  width:min(900px,100vw);height:25vh;min-height:11em;display:flex;flex-direction:column;
+  background:#fff;color:#202124;border:1px solid #9aa0a6;border-top:none;
+  border-radius:0 0 8px 8px;box-shadow:0 4px 16px rgba(0,0,0,.4)}
+#songml-note-pane[hidden]{display:none}
+.np-bar{display:flex;align-items:center;gap:8px;padding:4px 8px;background:#f1f3f4;
+  border-bottom:1px solid #dadce0;flex:none}
+.np-title{font-weight:700;white-space:nowrap}
+.np-msg{flex:1;min-width:0;color:#b06000;font-size:14px}
+#songml-note-pane button{min-width:72px;min-height:40px;padding:0 12px;font:inherit;
+  border:none;border-radius:6px;cursor:pointer;background:#dadce0;color:#202124}
+#songml-note-pane .np-save{background:#0b8043;color:#fff;font-weight:700}
+#songml-note-pane textarea{flex:1;min-height:0;margin:0;padding:8px 10px;border:none;
+  resize:none;font:16px/1.35 system-ui,-apple-system,sans-serif;outline:none}
+.song .bar-num .bar-note{display:inline-block;position:relative;margin-left:4px;padding:0 4px;
+  line-height:inherit;border-radius:3px;background:#fbbc04;color:#202124;font-style:normal;
+  cursor:pointer}
+/* A bigger touch target than the glyph, without growing the row. */
+.song .bar-num .bar-note::before{content:"";position:absolute;inset:-8px -8px}
+#songml-note-tip{position:fixed;z-index:970;max-width:min(360px,80vw);max-height:40vh;
+  overflow:auto;padding:6px 10px;background:#fffde7;color:#202124;border:1px solid #c6a700;
+  border-radius:6px;box-shadow:0 2px 10px rgba(0,0,0,.3);white-space:pre-wrap;
+  overflow-wrap:anywhere;font-size:15px;line-height:1.35}
+#songml-note-tip[hidden]{display:none}
 """
 
 _MIX_JS = """
@@ -451,6 +491,7 @@ _MIX_JS = """
 (function () {
   'use strict';
   var WRITE_TOKEN = __WRITE_TOKEN__;
+  var SONG_PATH = __SONG_PATH__;  // the song's path under --root: keys its bar notes
   var panel = document.getElementById('songml-mix');
   if (!panel) return;
 
@@ -494,7 +535,8 @@ _MIX_JS = """
   }
 
   function showMsg() {
-    msgEl.textContent = Date.now() < flashUntil ? flashMsg : (statusMsg || syncMsg);
+    msgEl.textContent = Date.now() < flashUntil ? flashMsg
+      : (statusMsg || syncMsg || notesProblem);
   }
 
   // -- Transport-sheet sync, slice T1: bar map and playhead ----------------------------
@@ -709,6 +751,9 @@ _MIX_JS = """
   function userScroll(e) {
     if (paused || !anchor || !anchor.playing || editOpen() || braceArmed) return;
     if (e.target && e.target.nodeType === 1 && panel.contains(e.target)) return;
+    // Scrolling a bar note's editor, tip or menu isn't scrolling the chart (#43).
+    if (e.target && e.target.closest &&
+        e.target.closest('#songml-note-pane, #songml-note-tip, #songml-bar-menu')) return;
     setPaused(true);
   }
   window.addEventListener('wheel', function (e) { if (!e.ctrlKey) userScroll(e); },
@@ -783,6 +828,7 @@ _MIX_JS = """
   }
 
   async function onTap(e) {
+    if (menuPress) { menuPress = false; return; }  // a long-press menu or its closing press
     if (braceArmed || braceEnded) { braceEnded = false; return; }  // a brace drag, not a tap
     var idx = barAt(e);
     var moved = downAt && Math.abs(e.clientX - downAt.x) + Math.abs(e.clientY - downAt.y) > 10;
@@ -828,6 +874,7 @@ _MIX_JS = """
     braceBtn.classList.toggle('lit', on);
     braceBtn.setAttribute('aria-pressed', on ? 'true' : 'false');
     markPending(-1, -1);
+    if (on) closeMenu();
     if (on) flash('drag across the bars to loop (Set loop or L again to cancel)', 6000);
   }
 
@@ -1292,6 +1339,323 @@ _MIX_JS = """
   hideBtn.addEventListener('click', function () { setManage(!manage); });
   showAllBtn.addEventListener('click', onShowAll);
 
+  // -- Bar notes (songml#43) ------------------------------------------------------------
+  // A right-click on a bar (or the touchscreen's long-press, which fires the same
+  // contextmenu event) opens the page's own bar menu; Notes opens the editor pane. Notes
+  // live in one localStorage store for every song: per song path, then per chart bar
+  // number. A bar with a note gets an indicator after its number and time; hovering it
+  // shows the note, a tap or click opens the editor. Renaming a song orphans its notes,
+  // and editing a chart so bars shift leaves notes on their old bar numbers (accepted, as
+  // with the tree's hide store). Notes need neither Live nor bar sync.
+  var KEY_NOTES = 'songml.notes.v1';
+  var NOTES_NO_STORAGE = 'bar notes unavailable: browser storage unavailable';
+  var NOTES_UNREADABLE = 'saved bar notes unreadable: not shown, not saved';
+  var notesStore = { songs: {} };  // format v1: {songs: {songPath: {bar: text}}}
+  var notesProblem = '';     // why notes can't be used, shown in the menu and the strip
+  var notesLocked = false;   // the saved value is unreadable: never overwrite it ourselves
+  var noteBars = Array.prototype.map.call(
+    document.querySelectorAll('.song .bar-num[data-bar]'), function (el) {
+      return { bar: el.dataset.bar, el: el, strip: el.closest('.strip'), ind: null };
+    });
+  var menuPress = false;     // this press opened or closed the bar menu: no tap-a-bar
+  var menuBar = null;        // the bar number the menu is for
+  var noteBar = null;        // the bar number the editor is for, while it's open
+  var noteOpened = '';       // the note's text when the editor opened
+
+  function validNotes(v) {
+    if (!v || typeof v !== 'object' || Array.isArray(v)) return false;
+    var songs = v.songs;
+    if (!songs || typeof songs !== 'object' || Array.isArray(songs)) return false;
+    return Object.keys(songs).every(function (k) {
+      var bars = songs[k];
+      if (!bars || typeof bars !== 'object' || Array.isArray(bars)) return false;
+      return Object.keys(bars).every(function (b) {
+        return /^-?[0-9]+$/.test(b) && typeof bars[b] === 'string' && bars[b].trim() !== '';
+      });
+    });
+  }
+
+  function loadNotes() {  // at load, before each save, and when another tab changes it
+    var raw;
+    try {
+      raw = localStorage.getItem(KEY_NOTES);
+    } catch (e) {
+      notesProblem = NOTES_NO_STORAGE;
+      notesStore = { songs: {} };
+      return;
+    }
+    notesProblem = '';
+    notesLocked = false;
+    var v = null;
+    if (raw !== null) {
+      try { v = JSON.parse(raw); } catch (e) { v = null; }
+      if (!validNotes(v)) {
+        // Loud, and left as it is: not read as empty, not overwritten. The menu's
+        // "Replace saved notes" (confirmed) is the one way to replace it.
+        notesProblem = NOTES_UNREADABLE;
+        notesLocked = true;
+        notesStore = { songs: {} };
+        return;
+      }
+    }
+    notesStore = v || { songs: {} };
+  }
+
+  function songNotes() { return notesStore.songs[SONG_PATH] || {}; }
+
+  function noteFor(bar) {
+    var notes = songNotes();
+    return Object.prototype.hasOwnProperty.call(notes, bar) ? notes[bar] : '';
+  }
+
+  function writeNotes(store) {  // '' when written, else why not
+    try {
+      localStorage.setItem(KEY_NOTES, JSON.stringify(store));
+    } catch (e) {
+      return 'note not saved: browser storage refused it (' + e.name + ')';
+    }
+    return '';
+  }
+
+  function drawNotes() {  // the indicators, from the store; the strip's standing message
+    noteBars.forEach(function (b) {
+      var text = noteFor(b.bar);
+      if (!text) {
+        if (b.ind) { b.ind.parentNode.removeChild(b.ind); b.ind = null; }
+        return;
+      }
+      if (!b.ind) b.ind = makeIndicator(b);
+      b.ind.setAttribute('aria-label', 'Note on bar ' + b.bar);
+    });
+    if (tipFor && !tipFor.ind) hideTip();
+    showMsg();
+    relayout();  // in case an indicator moved a bar cell
+  }
+
+  function makeIndicator(b) {
+    var ind = document.createElement('span');
+    ind.className = 'bar-note';
+    ind.setAttribute('role', 'button');
+    ind.textContent = '✎';
+    b.el.appendChild(ind);
+    ind.addEventListener('pointerenter', function (e) {
+      if (e.pointerType === 'mouse') showTip(b);
+    });
+    ind.addEventListener('pointerleave', function (e) {
+      if (e.pointerType === 'mouse') hideTipSoon();
+    });
+    ind.addEventListener('click', function (e) {
+      // A brace drag's release or a menu press: those handlers own this click.
+      if (braceArmed || braceEnded || menuPress) return;
+      e.stopPropagation();  // a tap on the indicator opens the note; it doesn't locate
+      hideTip();
+      openNote(b.bar);
+    });
+    return ind;
+  }
+
+  // The tip: shown while the mouse is over the indicator or the tip itself. A short grace
+  // lets the mouse cross from one to the other; leaving both hides it.
+  var tip = document.createElement('div');
+  tip.id = 'songml-note-tip';
+  tip.setAttribute('role', 'tooltip');
+  tip.hidden = true;
+  document.body.appendChild(tip);
+  var tipFor = null, tipTimer = 0;
+
+  function showTip(b) {
+    clearTimeout(tipTimer);
+    var text = noteFor(b.bar);
+    if (!text || !b.ind) { hideTip(); return; }
+    tipFor = b;
+    tip.textContent = text;
+    tip.hidden = false;
+    var r = b.ind.getBoundingClientRect();
+    var w = tip.offsetWidth, h = tip.offsetHeight;
+    var room = window.innerHeight - panel.offsetHeight;
+    var top = r.bottom + 2 + h <= room ? r.bottom + 2 : Math.max(0, r.top - 2 - h);
+    tip.style.left = Math.max(0, Math.min(r.left, window.innerWidth - w)) + 'px';
+    tip.style.top = top + 'px';
+  }
+
+  function hideTipSoon() {
+    clearTimeout(tipTimer);
+    tipTimer = setTimeout(hideTip, 250);
+  }
+
+  function hideTip() {
+    clearTimeout(tipTimer);
+    tipFor = null;
+    tip.hidden = true;
+  }
+
+  tip.addEventListener('pointerenter', function () { clearTimeout(tipTimer); });
+  tip.addEventListener('pointerleave', hideTipSoon);
+  window.addEventListener('scroll', function () {  // the indicator moved out from under it
+    if (tipFor) hideTip();
+  }, { passive: true });
+
+  // The bar menu: the page's own popup (the browser's can't carry an item of ours). Built
+  // as a real menu, so later items have a home.
+  var menu = document.createElement('div');
+  menu.id = 'songml-bar-menu';
+  menu.setAttribute('role', 'menu');
+  menu.hidden = true;
+  menu.innerHTML = '<div class="bm-head"></div><div class="bm-prob" hidden></div>' +
+    '<button type="button" role="menuitem" class="bm-notes">Notes…</button>' +
+    '<button type="button" role="menuitem" class="bm-reset" hidden>' +
+    'Replace saved notes…</button>';
+  document.body.appendChild(menu);
+  var menuHead = menu.querySelector('.bm-head'), menuProb = menu.querySelector('.bm-prob');
+  var menuNotes = menu.querySelector('.bm-notes'), menuReset = menu.querySelector('.bm-reset');
+
+  function noteBarAt(e) {  // the noteBars entry under an event: its strip, then its column
+    var strip = e.target && e.target.closest ? e.target.closest('.song .strip') : null;
+    if (!strip) return null;
+    for (var i = 0; i < noteBars.length; i++) {
+      if (noteBars[i].strip !== strip) continue;
+      var r = noteBars[i].el.getBoundingClientRect();
+      if (e.clientX >= r.left && e.clientX < r.right) return noteBars[i];
+    }
+    return null;
+  }
+
+  function openMenu(bar, x, y) {
+    loadNotes();  // fresh: another tab may have fixed or broken the store
+    menuBar = bar;
+    menuHead.textContent = 'Bar ' + bar;
+    menuProb.textContent = notesProblem;
+    menuProb.hidden = !notesProblem;
+    menuNotes.disabled = !!notesProblem;
+    menuReset.hidden = !notesLocked;
+    menu.hidden = false;
+    var w = menu.offsetWidth, h = menu.offsetHeight;
+    menu.style.left = Math.max(0, Math.min(x, window.innerWidth - w)) + 'px';
+    menu.style.top = Math.max(0, Math.min(y, window.innerHeight - h)) + 'px';
+    if (!menuNotes.disabled) menuNotes.focus({ preventScroll: true });
+  }
+
+  function closeMenu() {
+    menu.hidden = true;
+    menuBar = null;
+  }
+
+  // Capture phase, registered after the drawer's: a press outside an open menu closes it,
+  // and a press on the chart that does so does nothing else (no locate, no brace).
+  window.addEventListener('pointerdown', function (e) {
+    menuPress = false;
+    if (menu.hidden) return;
+    var t = e.target && e.target.nodeType === 1 ? e.target : null;
+    if (t && menu.contains(t)) return;
+    closeMenu();
+    if (t && t.closest('.song .strip') && !braceArmed) menuPress = true;
+  }, true);
+
+  document.addEventListener('contextmenu', function (e) {
+    var b = noteBarAt(e);
+    if (!b) return;           // off the bars: the browser's own menu, as before
+    e.preventDefault();       // on a bar: never the browser's menu
+    menuPress = true;         // a long-press may still send a click: it mustn't locate
+    if (editOpen()) return;   // the edit overlay covers the chart
+    if (braceArmed || braceFrom !== null) return;  // armed Set loop owns the sheet
+    if (swallowClick) return; // this press closed the track drawer: close only (§3.3)
+    hideTip();
+    openMenu(b.bar, e.clientX, e.clientY);
+  });
+
+  window.addEventListener('keydown', function (e) {
+    if (e.key === 'Escape' && !menu.hidden) closeMenu();
+  });
+  window.addEventListener('resize', closeMenu);
+  window.addEventListener('wheel', function () { if (!menu.hidden) closeMenu(); },
+                          { passive: true });
+  menuNotes.addEventListener('click', function () {
+    var bar = menuBar;
+    closeMenu();
+    if (bar !== null) openNote(bar);
+  });
+  menuReset.addEventListener('click', function () {
+    closeMenu();
+    if (!window.confirm('The saved bar notes for every song can’t be read. ' +
+                        'Replace them with an empty store? They are lost for good.')) return;
+    var why = writeNotes({ songs: {} });
+    if (why) { flash(why); return; }
+    loadNotes();
+    drawNotes();
+  });
+
+  // The editor pane: a quarter of the screen over the chart's top. Save writes the note
+  // and closes; saving an empty note clears it; Cancel discards. Space and L don't reach
+  // the transport while focus is in it (panelKey).
+  var pane = document.createElement('div');
+  pane.id = 'songml-note-pane';
+  pane.setAttribute('role', 'dialog');
+  pane.hidden = true;
+  pane.innerHTML = '<div class="np-bar"><span class="np-title"></span>' +
+    '<span class="np-msg" role="status"></span>' +
+    '<button type="button" class="np-cancel">Cancel</button>' +
+    '<button type="button" class="np-save">Save</button></div>' +
+    '<textarea class="np-text" aria-label="Bar note" spellcheck="true"></textarea>';
+  document.body.appendChild(pane);
+  var paneTitle = pane.querySelector('.np-title'), paneMsg = pane.querySelector('.np-msg');
+  var paneText = pane.querySelector('.np-text');
+  pane.setAttribute('aria-label', 'Bar note');
+
+  function openNote(bar) {
+    if (noteBar !== null && paneText.value !== noteOpened && String(bar) !== noteBar) {
+      if (!window.confirm('Discard the unsaved note for bar ' + noteBar + '?')) return;
+    }
+    loadNotes();
+    if (notesProblem) { closeNote(); drawNotes(); flash(notesProblem); return; }
+    noteBar = String(bar);
+    noteOpened = noteFor(noteBar);
+    paneTitle.textContent = 'Notes · bar ' + noteBar;
+    paneMsg.textContent = '';
+    paneText.value = noteOpened;
+    pane.hidden = false;
+    paneText.focus({ preventScroll: true });
+  }
+
+  function closeNote() {
+    pane.hidden = true;
+    noteBar = null;
+    noteOpened = '';
+    paneText.value = '';
+    paneMsg.textContent = '';
+    if (document.activeElement === paneText) paneText.blur();
+  }
+
+  function saveNote() {
+    if (noteBar === null) return;
+    loadNotes();  // re-read: another tab may have saved notes since this page loaded
+    if (notesProblem) { paneMsg.textContent = notesProblem; drawNotes(); return; }
+    var text = paneText.value, songs = notesStore.songs;
+    var notes = Object.assign({}, songs[SONG_PATH] || {});
+    if (text.trim() === '') delete notes[noteBar]; else notes[noteBar] = text;
+    var next = { songs: Object.assign({}, songs) };
+    if (Object.keys(notes).length) next.songs[SONG_PATH] = notes;
+    else delete next.songs[SONG_PATH];
+    var why = writeNotes(next);
+    if (why) { paneMsg.textContent = why; return; }  // the pane stays open: nothing lost
+    notesStore = next;
+    closeNote();
+    drawNotes();
+  }
+
+  pane.querySelector('.np-save').addEventListener('click', saveNote);
+  pane.querySelector('.np-cancel').addEventListener('click', closeNote);
+  pane.addEventListener('keydown', function (e) {
+    if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) { e.preventDefault(); saveNote(); }
+    if (e.key !== 'Escape') return;
+    if (paneText.value === noteOpened) closeNote();
+    else paneMsg.textContent = 'unsaved: Save or Cancel';
+  });
+  window.addEventListener('storage', function (e) {
+    if (e.key !== KEY_NOTES && e.key !== null) return;
+    loadNotes();
+    drawNotes();
+  });
+
   function render() {
     var s = state;
     var up = !!s && s.live === 'ok';
@@ -1444,6 +1808,7 @@ _MIX_JS = """
     if (e.key !== key || e.altKey || e.ctrlKey || e.metaKey || e.isComposing) return false;
     if (editOpen()) return false;
     var t = e.target && e.target.nodeType === 1 ? e.target : null;
+    if (t && t.closest('#songml-note-pane')) return false;  // the bar-note editor: typing
     return !(t && (t.isContentEditable || t.closest('input, textarea, select')));
   }
   function spaceIsTransport(e) { return panelKey(e, ' '); }
@@ -1499,6 +1864,8 @@ _MIX_JS = """
   // bottom and the body's padding follow it.
   new ResizeObserver(fitBody).observe(panel.querySelector('.mix-strip'));
 
+  loadNotes();
+  drawNotes();
   loadStore();
   treeMessage('Reading tracks from Live\u2026');
   fitBody();
@@ -1643,7 +2010,11 @@ def to_html_string(
         else ""
     )
     mix_script = (
-        "<script>\n" + _MIX_JS.replace("__WRITE_TOKEN__", _json.dumps(write_token)) + "\n</script>"
+        "<script>\n"
+        + _MIX_JS.replace("__WRITE_TOKEN__", _json.dumps(write_token)).replace(
+            "__SONG_PATH__", _json.dumps(song_path).replace("</", "<\\/")
+        )
+        + "\n</script>"
         if show_mix
         else ""
     )
