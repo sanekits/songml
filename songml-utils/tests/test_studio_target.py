@@ -301,7 +301,11 @@ def _page(cls) -> str:
 def test_page_offers_both_rooms_with_studio(rooms: Rooms) -> None:
     page = _page(rooms.cls)
     assert 'var ROOMS = ["mixroom", "studio"];' in page
-    assert '<span class="mix-room" role="group" aria-label="Target room">' in page
+    # #51: the target control sits next to Tracks, not between Stop and the position controls
+    assert '<span class="mix-room"></span>\n<button type="button" class="mix-toggle"' in page
+    stop = page.index('class="mix-stop"')
+    assert page.index('class="mix-posctl"') < page.index('class="mix-room"')
+    assert "mix-room" not in page[stop : page.index('class="mix-posctl"')]
     assert "'songml.mix.room.v1'" in page
     assert "'&room=' + encodeURIComponent(room)" in page
     assert "{ token: WRITE_TOKEN, room: room }" in page

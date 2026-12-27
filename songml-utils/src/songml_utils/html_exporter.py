@@ -372,14 +372,16 @@ _MIX_CSS = """
 .mix-live.down .mix-dot{background:#ea4335}
 .mix-msg{flex:1;min-width:8em;color:#fbbc04;font-size:15px;line-height:1.25}
 #songml-mix.down .mix-pos,#songml-mix.down .mix-meta{opacity:.4}
-#songml-mix .mix-toggle{margin-left:auto}
-/* Target switch (songml#49): the room the panel drives, always named next to the
-   transport. Studio also tints the strip's top edge, so the room shows at a glance. */
-.mix-room{display:flex;gap:4px;align-items:center}
-#songml-mix .mix-room button{min-width:48px;padding:0 12px;font-size:15px}
-#songml-mix .mix-room button.lit{background:#8ab4f8;color:#202124;font-weight:700}
-#songml-mix.room-studio .mix-room button.lit{background:#f6ae2d}
-.mix-room-name{font-weight:700;padding:0 6px}
+/* Target room (songml#49, placed by #51): a list box just left of Tracks, pushed right
+   with it; static text when the server offers one room. Studio also tints the strip's top
+   edge, so the room shows at a glance. */
+.mix-right{display:flex;align-items:center;gap:8px;margin-left:auto}  /* wraps as one */
+.mix-room{display:flex;align-items:center}
+#songml-mix .mix-room select{font:inherit;font-size:18px;font-weight:700;color:inherit;
+  background:#3c4043;border:none;border-radius:8px;min-height:56px;min-width:9em;
+  padding:0 12px;cursor:pointer;touch-action:manipulation}
+#songml-mix.room-studio .mix-room select{background:#f6ae2d;color:#202124}
+.mix-room-name{font-size:18px;font-weight:700;padding:0 6px}
 #songml-mix.room-studio{box-shadow:0 -2px 8px rgba(0,0,0,.35),inset 0 4px 0 #f6ae2d}
 #songml-mix .mix-toggle.lit{background:#8ab4f8;color:#202124;font-weight:700}
 .mix-posctl{display:flex;gap:6px}
@@ -1733,33 +1735,46 @@ _MIX_JS = """
 
   function treeTitle() { return 'Tracks \\u00b7 ' + ROOM_LABEL[room]; }
 
-  function drawRoom() {  // the target named next to the transport; a switch when 2 rooms
+  // The target, named next to Tracks (#51): a list box when the server offers two rooms,
+  // the room's name as static text when it offers one. Built once; drawRoom() keeps it
+  // showing the current room.
+  var roomSel = null;
+  if (ROOMS.length < 2) {
+    var roomName = document.createElement('span');
+    roomName.className = 'mix-room-name';
+    roomEl.appendChild(roomName);
+  } else {
+    roomSel = document.createElement('select');
+    roomSel.setAttribute('aria-label', 'Target room');
+    ROOMS.forEach(function (r) {
+      var o = document.createElement('option');
+      o.value = r;
+      o.textContent = ROOM_LABEL[r];
+      roomSel.appendChild(o);
+    });
+    roomSel.addEventListener('change', function () {
+      var r = roomSel.value;
+      // Hand focus back to the page: a focused select would swallow Space and L.
+      roomSel.blur();
+      setRoom(r);
+    });
+    roomEl.appendChild(roomSel);
+  }
+
+  function drawRoom() {
     panel.classList.toggle('room-studio', room === 'studio');
-    roomEl.textContent = '';
-    if (ROOMS.length < 2) {
-      var name = document.createElement('span');
-      name.className = 'mix-room-name';
-      name.textContent = ROOM_LABEL[room];
-      roomEl.appendChild(name);
-    } else {
-      ROOMS.forEach(function (r) {
-        var b = document.createElement('button');
-        b.type = 'button';
-        b.dataset.room = r;
-        b.textContent = ROOM_LABEL[r];
-        b.classList.toggle('lit', r === room);
-        b.setAttribute('aria-pressed', r === room ? 'true' : 'false');
-        b.disabled = busy;
-        b.addEventListener('click', function () { setRoom(r); });
-        roomEl.appendChild(b);
-      });
-    }
+    if (roomSel) roomSel.value = room;
+    else roomName.textContent = ROOM_LABEL[room];
     if (!manage) dtitle.textContent = treeTitle();
   }
 
   function setRoom(r) {  // exclusive: the panel drives exactly one room (Bert's default 1)
     if (r === room) return;
-    if (busy) { flash('wait for the command to finish before switching room'); return; }
+    if (busy) {  // the select already shows r: put it back on the room still targeted
+      drawRoom();
+      flash('wait for the command to finish before switching room');
+      return;
+    }
     room = r;
     roomNote = '';
     try { localStorage.setItem(KEY_ROOM, r); } catch (e) {
@@ -1972,7 +1987,6 @@ _MIX_HTML = """<div id="songml-mix" role="region" aria-label="Live transport">
 <div class="mix-strip">
 <button type="button" class="mix-play" aria-label="Play" disabled>&#9654;</button>
 <button type="button" class="mix-stop" aria-label="Stop" disabled>&#9632;</button>
-<span class="mix-room" role="group" aria-label="Target room"></span>
 <span class="mix-posctl">
 <button type="button" class="mix-home" disabled>|&#9664; 1.1</button>
 <button type="button" class="mix-prev" disabled>&#9664; bar</button>
@@ -1985,7 +1999,8 @@ _MIX_HTML = """<div id="songml-mix" role="region" aria-label="Live transport">
 <span class="mix-meta"></span>
 <span class="mix-live"><span class="mix-dot"></span><span class="mix-live-text">Live &hellip;</span></span>
 <span class="mix-msg" role="status"></span>
-<button type="button" class="mix-toggle" aria-expanded="false" aria-label="Tracks">&#9776; Tracks</button>
+<span class="mix-right"><span class="mix-room"></span>
+<button type="button" class="mix-toggle" aria-expanded="false" aria-label="Tracks">&#9776; Tracks</button></span>
 </div>
 <div class="mix-drawer" role="dialog" aria-label="Tracks">
 <div class="mix-dhead"><span class="mix-dtitle">Tracks</span>
