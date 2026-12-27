@@ -375,7 +375,8 @@ _MIX_CSS = """
 /* Target room (songml#49, placed by #51): a list box just left of Tracks, pushed right
    with it; static text when the server offers one room. Studio also tints the strip's top
    edge, so the room shows at a glance. */
-.mix-room{display:flex;align-items:center;margin-left:auto}
+.mix-right{display:flex;align-items:center;gap:8px;margin-left:auto}  /* wraps as one */
+.mix-room{display:flex;align-items:center}
 #songml-mix .mix-room select{font:inherit;font-size:18px;font-weight:700;color:inherit;
   background:#3c4043;border:none;border-radius:8px;min-height:56px;min-width:9em;
   padding:0 12px;cursor:pointer;touch-action:manipulation}
@@ -1998,8 +1999,8 @@ _MIX_HTML = """<div id="songml-mix" role="region" aria-label="Live transport">
 <span class="mix-meta"></span>
 <span class="mix-live"><span class="mix-dot"></span><span class="mix-live-text">Live &hellip;</span></span>
 <span class="mix-msg" role="status"></span>
-<span class="mix-room"></span>
-<button type="button" class="mix-toggle" aria-expanded="false" aria-label="Tracks">&#9776; Tracks</button>
+<span class="mix-right"><span class="mix-room"></span>
+<button type="button" class="mix-toggle" aria-expanded="false" aria-label="Tracks">&#9776; Tracks</button></span>
 </div>
 <div class="mix-drawer" role="dialog" aria-label="Tracks">
 <div class="mix-dhead"><span class="mix-dtitle">Tracks</span>
