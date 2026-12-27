@@ -24,7 +24,13 @@ from .html_exporter import _CSS, to_html_string
 from .midi_exporter import export_midi
 from .mixroom import CommandResult, MixLayer
 from .parser import ParseError, parse_songml
-from .tempo_bridge import StudioLink, TempoBridge, parse_studio, reply_bind_for
+from .tempo_bridge import (
+    StudioLink,
+    StudioPortTaken,
+    TempoBridge,
+    parse_studio,
+    reply_bind_for,
+)
 
 _INDEX_CSS = (
     _CSS
@@ -113,6 +119,9 @@ _MAX_FILE_OP_BYTES = 4096  # max POST /api/{create,rename,delete} body
 # the re-read state, so the page shows what Live reports whatever the outcome.
 _MIX_STATUS_HTTP = {"ok": 200, "refused": 409, "unconfirmed": 504, "unreachable": 502}
 _MIX_COMMANDS = ("play", "stop", "locate", "mute", "loop", "brace")
+# The rooms a panel can target (songml#49). Every /api/mix/* call names one: the target is
+# the page's, never the server's, so a panel open in each room never fights over it.
+_MIX_ROOMS = ("mixroom", "studio")
 
 
 class _Handler(BaseHTTPRequestHandler):
@@ -121,6 +130,10 @@ class _Handler(BaseHTTPRequestHandler):
     bars_per_row: int
     write_token: str | None = None
     mix: MixLayer | None = None
+    # The studio target (songml#49, --studio): its layer, or why it's off when --studio
+    # was given but the studio had no route at startup.
+    studio: MixLayer | None = None
+    studio_off: str | None = None
 
     def log_message(self, format, *args):  # noqa: A002
         sys.stderr.write(f"[{self.log_date_time_string()}] {format % args}\n")
@@ -226,6 +239,7 @@ class _Handler(BaseHTTPRequestHandler):
                 write_token=self.__class__.write_token,
                 song_path=rel_path,
                 mixroom=self.__class__.mix is not None,
+                rooms=self._rooms(),
             )
             self._send(200, "text/html; charset=utf-8", rendered.encode())
         except ParseError as e:
@@ -530,6 +544,41 @@ class _Handler(BaseHTTPRequestHandler):
             self._send(404, "text/plain", b"Not found")
         return mix
 
+    def _rooms(self) -> list[str]:
+        """The targets the panel offers: the studio whenever --studio was given, so a
+        studio that's off at startup is still named, with its reason."""
+        cls = self.__class__
+        has_studio = cls.studio is not None or cls.studio_off is not None
+        return ["mixroom", "studio"] if has_studio else ["mixroom"]
+
+    def _room_layer(self, room: object) -> MixLayer | None:
+        """The layer for a request's ``room``, or None after sending the error response.
+
+        No default room: a call that doesn't name one is refused (a page older than the
+        target switch, which must be reloaded), never sent to the mixroom on a guess.
+        """
+        cls = self.__class__
+        if room is None:
+            self._send_json(
+                400, {"ok": False, "error": "no room named in the request (reload the page)"}
+            )
+            return None
+        if room not in _MIX_ROOMS:
+            self._send_json(400, {"ok": False, "error": f"unknown room {room!r}"})
+            return None
+        if room == "mixroom":
+            return cls.mix
+        if cls.studio is not None:
+            return cls.studio
+        if cls.studio_off is not None:
+            self._send_json(503, {"ok": False, "error": f"studio target {cls.studio_off}"})
+        else:
+            self._send_json(
+                404,
+                {"ok": False, "error": "no studio target: songml-serve runs without --studio"},
+            )
+        return None
+
     def _send_json(self, code: int, obj: dict) -> None:
         self._send(code, "application/json", json.dumps(obj).encode("utf-8"))
 
@@ -543,7 +592,10 @@ class _Handler(BaseHTTPRequestHandler):
         query = parse_qs(urlparse(self.path).query)
         if not self._check_token(query.get("token", [None])[0]):
             return
-        self._send_json(200, {"ok": True, "state": mix.state()})
+        layer = self._room_layer(query.get("room", [None])[0])
+        if layer is None:
+            return
+        self._send_json(200, {"ok": True, "state": layer.state()})
 
     def _handle_mix_command(self, command: str):
         # POST /api/mix/{play,stop,locate,mute,loop,brace} with "token" in the JSON body.
@@ -553,6 +605,9 @@ class _Handler(BaseHTTPRequestHandler):
             return
         payload = self._read_json_payload(_MAX_MIX_BYTES)
         if payload is None:
+            return
+        mix = self._room_layer(payload.get("room"))
+        if mix is None:
             return
         result: CommandResult
         if command == "play":
@@ -592,6 +647,8 @@ def _make_handler(
     write_token: str | None = None,
     mix: MixLayer | None = None,
     display_root: str | None = None,
+    studio: MixLayer | None = None,
+    studio_off: str | None = None,
 ) -> type[_Handler]:
     class Handler(_Handler):
         pass
@@ -601,6 +658,8 @@ def _make_handler(
     Handler.bars_per_row = bars_per_row
     Handler.write_token = write_token
     Handler.mix = mix
+    Handler.studio = studio
+    Handler.studio_off = studio_off
     return Handler
 
 
@@ -742,9 +801,10 @@ def main() -> int:
         "--studio",
         metavar="HOST[:PORT]",
         help=(
-            "Run the tempo bridge (needs --mixroom): when the mixroom tempo changes, set "
-            "the studio Live's tempo over its AbletonOSC at HOST:PORT (default port 11000) "
-            "once and confirm it. Replies come back on this host's address for HOST, :11001"
+            "The studio Live's AbletonOSC at HOST:PORT (default port 11000; needs "
+            "--mixroom). Adds the panel's Studio target and runs the tempo bridge: when "
+            "the mixroom tempo changes, set the studio tempo once and confirm it. Replies "
+            "come back on this host's address for HOST, :11001"
         ),
     )
     args = parser.parse_args()
@@ -770,7 +830,9 @@ def main() -> int:
         return 1
     mix = MixLayer() if args.mixroom else None
     bridge: TempoBridge | None = None
+    studio_layer: MixLayer | None = None
     bridge_off = "disabled (--studio to enable)"
+    studio_off: str | None = None
     if args.studio is not None:
         if mix is None:
             print(
@@ -790,17 +852,25 @@ def main() -> int:
             # condition, not a misconfiguration: the panel still serves (#45, PR #46
             # review). The bridge stays off until a restart finds the route, and the
             # banner and stderr both say so.
-            bridge_off = (
+            studio_off = (
                 f"DISABLED: no route to studio {studio[0]}:{studio[1]} at startup ({e}); "
                 "restart songml-serve to retry"
             )
-            print(f"songml-serve: tempo bridge {bridge_off}", file=sys.stderr)
+            bridge_off = studio_off
+            print(f"songml-serve: tempo bridge and studio target {studio_off}", file=sys.stderr)
         else:
-            bridge = TempoBridge(mix, StudioLink(live=studio, bind=reply_bind))
+            # One owner for the studio reply port (songml#49): the studio's mix layer
+            # holds it, and the bridge speaks through that layer.
+            studio_layer = MixLayer(
+                live=studio, bind=reply_bind, room="studio", port_taken=StudioPortTaken
+            )
+            bridge = TempoBridge(mix, StudioLink(studio_layer))
     if args.display_root is not None and not args.display_root.strip():
         print("Error: --display-root is empty", file=sys.stderr)
         return 1
-    handler = _make_handler(root, args.bars_per_row, write_token, mix, args.display_root)
+    handler = _make_handler(
+        root, args.bars_per_row, write_token, mix, args.display_root, studio_layer, studio_off
+    )
     try:
         server = ThreadingHTTPServer(("0.0.0.0", args.port), handler)
     except OSError as e:
@@ -831,10 +901,15 @@ def main() -> int:
             # Raises MixroomPortTaken (a SystemExit naming port and holder) if 11001
             # is held: songml-serve never runs without the mix layer it was asked for.
             mix.start()
-            if bridge is not None:
+            if studio_layer is not None and bridge is not None:
                 # Raises StudioPortTaken the same way for the studio reply port.
+                studio_layer.start()
                 bridge.start()
         except BaseException:
+            if bridge is not None:
+                bridge.close()
+            if studio_layer is not None:
+                studio_layer.close()
             mix.close()
             server.server_close()
             raise
@@ -851,6 +926,15 @@ def main() -> int:
             f"enabled (AbletonOSC {mix.live[0]}:{mix.live[1]}, replies on :{mix.bind[1]})"
             if mix is not None
             else "disabled (--mixroom to enable)"
+        )
+    )
+    print(
+        "Studio:         "
+        + (
+            f"panel target (AbletonOSC {studio_layer.live[0]}:{studio_layer.live[1]}, "
+            f"replies on {studio_layer.bind[0]}:{studio_layer.bind[1]})"
+            if studio_layer is not None
+            else studio_off or "disabled (--studio to enable)"
         )
     )
     print(
@@ -871,6 +955,8 @@ def main() -> int:
         server.server_close()
         if bridge is not None:
             bridge.close()
+        if studio_layer is not None:
+            studio_layer.close()
         if mix is not None:
             mix.close()
     return 0

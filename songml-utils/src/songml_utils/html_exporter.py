@@ -373,6 +373,14 @@ _MIX_CSS = """
 .mix-msg{flex:1;min-width:8em;color:#fbbc04;font-size:15px;line-height:1.25}
 #songml-mix.down .mix-pos,#songml-mix.down .mix-meta{opacity:.4}
 #songml-mix .mix-toggle{margin-left:auto}
+/* Target switch (songml#49): the room the panel drives, always named next to the
+   transport. Studio also tints the strip's top edge, so the room shows at a glance. */
+.mix-room{display:flex;gap:4px;align-items:center}
+#songml-mix .mix-room button{min-width:48px;padding:0 12px;font-size:15px}
+#songml-mix .mix-room button.lit{background:#8ab4f8;color:#202124;font-weight:700}
+#songml-mix.room-studio .mix-room button.lit{background:#f6ae2d}
+.mix-room-name{font-weight:700;padding:0 6px}
+#songml-mix.room-studio{box-shadow:0 -2px 8px rgba(0,0,0,.35),inset 0 4px 0 #f6ae2d}
 #songml-mix .mix-toggle.lit{background:#8ab4f8;color:#202124;font-weight:700}
 .mix-posctl{display:flex;gap:6px}
 #songml-mix .mix-posctl button{min-width:48px;padding:0 10px;font-size:15px}
@@ -484,14 +492,16 @@ body.loop-arm .song .strip{touch-action:none;cursor:crosshair}
 """
 
 _MIX_JS = """
-// SongML mixroom panel (design: docs/mixroom-transport-design.md §4). Injected by
+// SongML transport panel (design: docs/mixroom-transport-design.md §4). Injected by
 // songml-serve only with --mixroom and editing enabled. __WRITE_TOKEN__ is
-// substituted server-side with a JSON-quoted value. The page only ever shows state
+// substituted server-side with a JSON-quoted value. It drives one Live at a time, the
+// page's target room (songml#49): ROOMS lists the rooms this server offers. The page only ever shows state
 // read back from Live: a press shows "busy" until the command's re-read arrives.
 (function () {
   'use strict';
   var WRITE_TOKEN = __WRITE_TOKEN__;
   var SONG_PATH = __SONG_PATH__;  // the song's path under --root: keys its bar notes
+  var ROOMS = __MIX_ROOMS__;      // ['mixroom'] or ['mixroom', 'studio']
   var panel = document.getElementById('songml-mix');
   if (!panel) return;
 
@@ -505,8 +515,30 @@ _MIX_JS = """
   var drawer = $('mix-drawer'), tree = $('mix-tree'), dfoot = $('mix-dfoot');
   var dcloseBtn = $('mix-dclose'), dtitle = $('mix-dtitle');
   var hideBtn = $('mix-hide'), showAllBtn = $('mix-showall');
+  var roomEl = $('mix-room');
 
-  var state = null;          // last state read from the server
+  // -- Target room (songml#49) ----------------------------------------------------------
+  // Per page and browser (localStorage), never server-global: a panel open in each room
+  // must not fight over one switch. Every /api/mix/* call carries it.
+  var KEY_ROOM = 'songml.mix.room.v1';
+  var ROOM_LABEL = { mixroom: 'Mixroom', studio: 'Studio' };
+  var roomNote = '';  // why the saved target couldn't be used or saved; '' when fine
+  var room = (function () {
+    var saved;
+    try { saved = localStorage.getItem(KEY_ROOM); } catch (e) {
+      roomNote = 'target not saved: browser storage unavailable';
+      return 'mixroom';
+    }
+    if (saved === null) return 'mixroom';
+    if (ROOMS.indexOf(saved) >= 0) return saved;
+    // Named, never silent: the panel says it is driving the mixroom instead.
+    roomNote = 'saved target ' + JSON.stringify(saved) +
+      ' is not offered by this server: driving the mixroom';
+    return 'mixroom';
+  })();
+
+  var state = null;          // last state read from the server, for the target room
+  var roomGen = 0;           // bumped on a room switch: a read still out is dropped
   var renderedRev = null;    // tracks_rev the tree was built for
   var busy = false;          // a command is in flight
   var pollTimer = null, polling = false;
@@ -536,7 +568,7 @@ _MIX_JS = """
 
   function showMsg() {
     msgEl.textContent = Date.now() < flashUntil ? flashMsg
-      : (statusMsg || syncMsg || notesProblem);
+      : (statusMsg || syncMsg || roomNote || notesProblem);
   }
 
   // -- Transport-sheet sync, slice T1: bar map and playhead ----------------------------
@@ -980,7 +1012,11 @@ _MIX_JS = """
   // is_grouped. Expand/collapse is the page's own state, keyed by name path; Live's fold
   // state is neither read nor written. Hide (§5) is a flag on a node, keyed by name path in
   // the same store; a node is drawn only if neither it nor an ancestor is hidden (§4.3).
-  var KEY_TREE = 'songml.mix.tree.v1';
+  // One store per room (songml#49): the studio set's tracks differ from the mixroom's.
+  // The mixroom keeps the key it had before the target switch, so its hide state stays.
+  function treeKey() {
+    return room === 'mixroom' ? 'songml.mix.tree.v1' : 'songml.mix.tree.' + room + '.v1';
+  }
   var NO_STORAGE = 'hide not saved: browser storage unavailable';
   var store = { hidden: [], collapsed: [] };  // name paths, format v1 (§5.3)
   var collapsed = {};       // pathKey -> true, from store.collapsed
@@ -1008,7 +1044,7 @@ _MIX_JS = """
     var raw;
     try {
       localStorage.removeItem('songml.mix.expanded');  // the retired tray's key (§6.2)
-      raw = localStorage.getItem(KEY_TREE);
+      raw = localStorage.getItem(treeKey());
     } catch (e) {
       storeProblem = NO_STORAGE;
       return;  // collapse still works for this page's lifetime
@@ -1041,7 +1077,7 @@ _MIX_JS = """
   function saveStore() {
     if (storeLocked) return;
     try {
-      localStorage.setItem(KEY_TREE, JSON.stringify(store));
+      localStorage.setItem(treeKey(), JSON.stringify(store));
       storeProblem = '';
     } catch (e) {
       storeProblem = NO_STORAGE;
@@ -1089,7 +1125,7 @@ _MIX_JS = """
     var scroll = tree.scrollTop;
     tree.textContent = '';
     nodes = [];
-    if (!tracks.length) { treeMessage('No tracks in the mixroom set.'); return; }
+    if (!tracks.length) { treeMessage('No tracks in the ' + room + ' set.'); return; }
     var byIndex = {};
     for (var i = 0; i < tracks.length; i++) {
       var t = tracks[i], parent = null;
@@ -1227,7 +1263,7 @@ _MIX_JS = """
   function setManage(on) {
     manage = on;
     drawer.classList.toggle('manage', on);
-    dtitle.textContent = on ? 'Hiding \\u2014 tap to hide or show' : 'Tracks';
+    dtitle.textContent = on ? 'Hiding \\u2014 tap to hide or show' : treeTitle();
     hideBtn.textContent = on ? 'Done' : 'Hide\\u2026';
     hideBtn.setAttribute('aria-pressed', on ? 'true' : 'false');
     showAllBtn.hidden = !on;
@@ -1330,7 +1366,7 @@ _MIX_JS = """
     if (drawerOpen && editOpen()) setDrawer(false);
   }).observe(document.body, { childList: true });
   window.addEventListener('storage', function (e) {
-    if (e.key !== KEY_TREE && e.key !== null) return;
+    if (e.key !== treeKey() && e.key !== null) return;
     loadStore();
     applyView();
   });
@@ -1664,7 +1700,7 @@ _MIX_JS = """
     panel.classList.toggle('down', !up);  // greys the last-read position: it's stale
     liveText.textContent = !s ? 'Live \\u2026' : up ? 'Live' : 'Live not answering';
     liveEl.title = (s && s.reason) || '';
-    if (s) statusMsg = up ? '' : (s.reason || 'mixroom Live not answering');
+    if (s) statusMsg = up ? '' : (s.reason || room + ' Live not answering');
     showMsg();
     if (!s) {
       document.body.classList.remove('sync-tap');
@@ -1695,6 +1731,57 @@ _MIX_JS = """
     syncUpdated();
   }
 
+  function treeTitle() { return 'Tracks \\u00b7 ' + ROOM_LABEL[room]; }
+
+  function drawRoom() {  // the target named next to the transport; a switch when 2 rooms
+    panel.classList.toggle('room-studio', room === 'studio');
+    roomEl.textContent = '';
+    if (ROOMS.length < 2) {
+      var name = document.createElement('span');
+      name.className = 'mix-room-name';
+      name.textContent = ROOM_LABEL[room];
+      roomEl.appendChild(name);
+    } else {
+      ROOMS.forEach(function (r) {
+        var b = document.createElement('button');
+        b.type = 'button';
+        b.dataset.room = r;
+        b.textContent = ROOM_LABEL[r];
+        b.classList.toggle('lit', r === room);
+        b.setAttribute('aria-pressed', r === room ? 'true' : 'false');
+        b.disabled = busy;
+        b.addEventListener('click', function () { setRoom(r); });
+        roomEl.appendChild(b);
+      });
+    }
+    if (!manage) dtitle.textContent = treeTitle();
+  }
+
+  function setRoom(r) {  // exclusive: the panel drives exactly one room (Bert's default 1)
+    if (r === room) return;
+    if (busy) { flash('wait for the command to finish before switching room'); return; }
+    room = r;
+    roomNote = '';
+    try { localStorage.setItem(KEY_ROOM, r); } catch (e) {
+      roomNote = 'target not saved: browser storage unavailable';
+    }
+    // Nothing read from the other room carries over: no state, no playhead, no tree.
+    roomGen++;
+    if (braceArmed) setArmed(false);
+    disarmShowAll();
+    state = null;
+    anchor = null;
+    renderedRev = null;
+    nodes = [];
+    tree.textContent = '';
+    loadStore();
+    treeMessage('Reading tracks from Live\\u2026');
+    statusMsg = '';
+    drawRoom();
+    render();
+    schedule(0);
+  }
+
   function schedule(delay) {
     clearTimeout(pollTimer);
     if (document.hidden) return;  // resumes on visibilitychange
@@ -1711,13 +1798,15 @@ _MIX_JS = """
     polling = true;
     // A poll that overlaps a command may catch the Play burst's position flick
     // (transport design §1): the panel shows it, the playhead doesn't (§3.1).
-    var gen = cmdGen, startedBusy = busy;
+    var gen = cmdGen, startedBusy = busy, rgen = roomGen;
     try {
-      var resp = await fetch('/api/mix/state?token=' + encodeURIComponent(WRITE_TOKEN),
-                             { cache: 'no-store' });
+      var resp = await fetch('/api/mix/state?token=' + encodeURIComponent(WRITE_TOKEN) +
+                             '&room=' + encodeURIComponent(room), { cache: 'no-store' });
       var data = await resp.json();
       var arrived = performance.now();
-      if (resp.ok && data.ok) {
+      if (rgen !== roomGen) {
+        // The target switched while this read was out: it is the other room's state.
+      } else if (resp.ok && data.ok) {
         state = data.state;
         if (!startedBusy && gen === cmdGen) adopt(state, arrived);
       } else {
@@ -1726,9 +1815,11 @@ _MIX_JS = """
         statusMsg = 'Mix state failed: ' + (data.error || ('HTTP ' + resp.status));
       }
     } catch (e) {
-      state = null;
-      anchor = null;
-      statusMsg = 'songml-serve not answering';
+      if (rgen === roomGen) {
+        state = null;
+        anchor = null;
+        statusMsg = 'songml-serve not answering';
+      }
     } finally {
       polling = false;
     }
@@ -1742,8 +1833,9 @@ _MIX_JS = """
     busy = true;
     cmdGen++;
     if (btn) btn.classList.add('busy');
+    drawRoom();
     render();
-    var payload = Object.assign({ token: WRITE_TOKEN }, body || {});
+    var payload = Object.assign({ token: WRITE_TOKEN, room: room }, body || {});
     try {
       var resp = await fetch('/api/mix/' + name, {
         method: 'POST',
@@ -1763,6 +1855,7 @@ _MIX_JS = """
       cmdGen++;
       if (btn) btn.classList.remove('busy');
     }
+    drawRoom();
     render();
     schedule(0);  // pick up the 4 Hz rate at once after Play
   }
@@ -1868,16 +1961,18 @@ _MIX_JS = """
   drawNotes();
   loadStore();
   treeMessage('Reading tracks from Live\u2026');
+  drawRoom();
   fitBody();
   render();
   schedule(0);
 })();
 """
 
-_MIX_HTML = """<div id="songml-mix" role="region" aria-label="Mixroom transport">
+_MIX_HTML = """<div id="songml-mix" role="region" aria-label="Live transport">
 <div class="mix-strip">
 <button type="button" class="mix-play" aria-label="Play" disabled>&#9654;</button>
 <button type="button" class="mix-stop" aria-label="Stop" disabled>&#9632;</button>
+<span class="mix-room" role="group" aria-label="Target room"></span>
 <span class="mix-posctl">
 <button type="button" class="mix-home" disabled>|&#9664; 1.1</button>
 <button type="button" class="mix-prev" disabled>&#9664; bar</button>
@@ -1913,6 +2008,7 @@ def to_html_string(
     write_token: str | None = None,
     song_path: str | None = None,
     mixroom: bool = False,
+    rooms: list[str] | None = None,
 ) -> str:
     title = _prop(doc, "Title", "Untitled")
     key = _prop(doc, "Key", "")
@@ -2011,9 +2107,9 @@ def to_html_string(
     )
     mix_script = (
         "<script>\n"
-        + _MIX_JS.replace("__WRITE_TOKEN__", _json.dumps(write_token)).replace(
-            "__SONG_PATH__", _json.dumps(song_path).replace("</", "<\\/")
-        )
+        + _MIX_JS.replace("__WRITE_TOKEN__", _json.dumps(write_token))
+        .replace("__SONG_PATH__", _json.dumps(song_path).replace("</", "<\\/"))
+        .replace("__MIX_ROOMS__", _json.dumps(rooms or ["mixroom"]))
         + "\n</script>"
         if show_mix
         else ""

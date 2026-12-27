@@ -20,18 +20,19 @@ Shape:
 
 * The mixroom side reuses the mix layer's AbletonOSC client (``MixLayer.read_tempo``):
   127.0.0.1:11001 has one owner per host (design §2.5).
-* The studio side is its own UDP socket. AbletonOSC answers a query at
+* The studio side is the studio's own mix layer (songml#49: the panel's Studio target), on
+  its own UDP socket. AbletonOSC answers a query at
   ``<sender IP>:11001``, so the socket is bound to port 11001 on the address this host
   uses to reach the studio (192.168.1.99 on Stablebeast), next to the mix layer's
   127.0.0.1:11001. Sending from that port also matters for the Windows Hyper-V firewall in
   mirrored WSL: unsolicited inbound UDP is blocked, but the studio's reply is the reverse
   of the bridge's own query flow (studio:11000 -> us:11001), so the firewall lets it in.
-  The socket is held for the bridge's whole life, like the mix layer's.
+  The socket is held for songml-serve's whole life, and the bridge's ``StudioLink`` speaks
+  through the layer that owns it (one owner per host:port).
 """
 
 from __future__ import annotations
 
-import errno
 import socket
 import sys
 import threading
@@ -39,8 +40,7 @@ import time
 from collections.abc import Callable
 from typing import Literal
 
-from songml_utils.mixroom import Address, Clock, MixLayer, find_udp_port_holder
-from songml_utils.osc import OSCError, decode_message, encode_message
+from songml_utils.mixroom import Address, Clock, MixLayer
 
 type Log = Callable[[str], None]
 type PushOutcome = Literal["confirmed", "unconfirmed", "studio-unreachable"]
@@ -98,96 +98,58 @@ def same_tempo(a: float, b: float) -> bool:
 
 
 class StudioLink:
-    """Set-and-confirm the studio Live's tempo over AbletonOSC. Used from one thread."""
+    """Set-and-confirm the studio Live's tempo over AbletonOSC.
+
+    Since songml#49 the studio has a full mix layer (the panel's Studio target), and the
+    link speaks through it: one owner per host:port, so the studio reply socket belongs
+    to that ``MixLayer``, whose receive thread routes each reply to the query waiting
+    for it. The link's behaviour is #45's: one set, then reads until one confirms or
+    ``confirm_timeout`` runs out. It never polls; the layer polls only while a panel
+    targets the studio.
+    """
 
     def __init__(
         self,
+        layer: MixLayer,
         *,
-        live: Address,
-        bind: Address,
         confirm_timeout: float = 0.4,
         reread_gap: float = 0.05,
         clock: Clock = time.monotonic,
     ) -> None:
-        self.live = live
-        self.bind = bind
+        self.layer = layer
         self.confirm_timeout = confirm_timeout
         self.reread_gap = reread_gap
         self.clock = clock
-        self._sock: socket.socket | None = None
 
-    def start(self) -> StudioLink:
-        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-        try:
-            sock.bind(self.bind)
-        except OSError as e:
-            sock.close()
-            if e.errno == errno.EADDRINUSE:
-                raise StudioPortTaken(self.bind, find_udp_port_holder(self.bind[1])) from e
-            raise
-        self._sock = sock
-        return self
+    @property
+    def live(self) -> Address:
+        return self.layer.live
 
-    def close(self) -> None:
-        if self._sock is not None:
-            self._sock.close()
-            self._sock = None
-
-    def _drain(self) -> None:
-        """Drop replies that arrived late for an earlier push."""
-        assert self._sock is not None
-        self._sock.setblocking(False)
-        try:
-            while True:
-                self._sock.recvfrom(65536)
-        except OSError:  # BlockingIOError: nothing left to drop
-            pass
-        finally:
-            self._sock.setblocking(True)
-
-    def _read_tempo(self, deadline: float) -> float | None:
-        """Wait for a get/tempo reply until ``deadline``. Other datagrams are skipped."""
-        assert self._sock is not None
-        while (left := deadline - self.clock()) > 0:
-            self._sock.settimeout(left)
-            try:
-                data, _peer = self._sock.recvfrom(65536)
-            except TimeoutError:
-                return None
-            try:
-                address, args = decode_message(data)
-            except OSCError:
-                continue
-            if address == GET_TEMPO and args and isinstance(args[0], int | float):
-                return float(args[0])
-        return None
+    @property
+    def bind(self) -> Address:
+        return self.layer.bind
 
     def push(self, tempo: float) -> tuple[PushOutcome, float | None]:
         """Set the studio tempo once and read it back. Returns the outcome and the last read.
 
         AbletonOSC can answer a read in the same tick as the write, before it lands, so a
         read of the old value is re-read until ``confirm_timeout``. The set itself is sent
-        once: re-sending it would be re-asserting.
+        once: re-sending it would be re-asserting. A send the network refuses (no route,
+        host down) is lost like an unanswered one: the reads time out, and the outcome is
+        ``studio-unreachable``.
         """
-        assert self._sock is not None, "StudioLink used before start()"
-        self._drain()
         deadline = self.clock() + self.confirm_timeout
         last: float | None = None
-        try:
-            self._sock.sendto(encode_message(SET_TEMPO, [float(tempo)]), self.live)
-            while True:
-                self._sock.sendto(encode_message(GET_TEMPO), self.live)
-                read = self._read_tempo(deadline)
-                if read is not None:
-                    last = read
-                    if same_tempo(read, tempo):
-                        return "confirmed", read
-                if self.clock() + self.reread_gap >= deadline:
-                    break
-                time.sleep(self.reread_gap)
-        except OSError:
-            # No route, host down, network not up: the studio is unreachable this time.
-            pass
+        self.layer._send(SET_TEMPO, [float(tempo)])
+        while (left := deadline - self.clock()) > 0:
+            reply = self.layer._query(GET_TEMPO, timeout=left)
+            if reply and isinstance(reply[0], int | float) and not isinstance(reply[0], bool):
+                last = float(reply[0])
+                if same_tempo(last, tempo):
+                    return "confirmed", last
+            if self.clock() + self.reread_gap >= deadline:
+                break
+            time.sleep(self.reread_gap)
         return ("studio-unreachable" if last is None else "unconfirmed"), last
 
 
@@ -248,15 +210,14 @@ class TempoBridge:
             self.step()
 
     def start(self) -> TempoBridge:
-        self.studio.start()
+        """Start polling. Both mix layers must already be started (``songml-serve``)."""
         self._thread = threading.Thread(target=self._run, name="tempo-bridge", daemon=True)
         self._thread.start()
         return self
 
     def close(self) -> None:
-        """Stop polling. Call before ``MixLayer.close`` so no read is left in flight."""
+        """Stop polling. Call before either ``MixLayer.close`` so no read is left in flight."""
         self._stop.set()
         if self._thread is not None:
             self._thread.join(2 + self.studio.confirm_timeout)
             self._thread = None
-        self.studio.close()

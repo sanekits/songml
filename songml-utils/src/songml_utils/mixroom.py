@@ -1,4 +1,7 @@
-"""Mixroom mix layer: transport and track mutes in the mixroom Live, over AbletonOSC.
+"""Mix layer: transport and track mutes in one Live set over AbletonOSC.
+
+Written for the mixroom Live; since songml#49 songml-serve runs a second one for the
+studio Live (``room="studio"``), on the socket the tempo bridge uses.
 
 Design: ``docs/mixroom-transport-design.md`` (sanekits/songml#14, #15). This module is the
 M1 slice: the OSC client, the poll loop, the watched window, the command guards and the
@@ -58,9 +61,12 @@ type Status = Literal["ok", "refused", "unconfirmed", "unreachable"]
 LIVE_ADDRESS: Address = ("127.0.0.1", 11000)
 REPLY_ADDRESS: Address = ("127.0.0.1", 11001)
 
-UNREACHABLE_REASON = (
-    "mixroom Live not answering: is Live open with AbletonOSC selected as a control surface?"
-)
+
+def unreachable_reason(room: str) -> str:
+    return f"{room} Live not answering: is Live open with AbletonOSC selected as a control surface?"
+
+
+UNREACHABLE_REASON = unreachable_reason("mixroom")
 
 TRANSPORT_QUERIES = (
     "/live/song/get/is_playing",
@@ -154,6 +160,9 @@ class MixroomPortTaken(SystemExit):
         )
 
 
+type PortTaken = Callable[[Address, str], SystemExit]
+
+
 def find_udp_port_holder(port: int) -> str:
     """Describe which Linux process holds UDP ``port`` (for the port-taken message)."""
     inodes: set[str] = set()
@@ -192,7 +201,15 @@ class MixLayer:
         bind: Address = REPLY_ADDRESS,
         timings: Timings | None = None,
         clock: Clock = time.monotonic,
+        room: str = "mixroom",
+        port_taken: PortTaken = MixroomPortTaken,
     ) -> None:
+        # ``room`` names the Live this layer drives in its reasons ("studio Live not
+        # answering"); ``port_taken`` is the SystemExit raised when ``bind`` is held. The
+        # studio's layer (songml#49) passes "studio" and ``StudioPortTaken``.
+        self.room = room
+        self.unreachable_reason = unreachable_reason(room)
+        self.port_taken = port_taken
         self.live = live
         self.bind = bind
         self.t = timings or Timings()
@@ -220,7 +237,7 @@ class MixLayer:
         except OSError as e:
             sock.close()
             if e.errno == errno.EADDRINUSE:
-                raise MixroomPortTaken(self.bind, find_udp_port_holder(self.bind[1])) from e
+                raise self.port_taken(self.bind, find_udp_port_holder(self.bind[1])) from e
             raise
         sock.settimeout(0.05)
         self._sock = sock
@@ -254,8 +271,19 @@ class MixLayer:
     # -- OSC plumbing --------------------------------------------------------------
 
     def _send(self, address: str, args: list[OSCArg] | tuple[OSCArg, ...] = ()) -> None:
+        """Send one message. A send the network refuses is recorded, not raised.
+
+        On loopback a send never fails; to the studio over the LAN (songml#49) it can
+        (EHOSTUNREACH once ARP gives up, ENETUNREACH while the link is down). Raised, it
+        would kill the poll thread for good. The message is lost like a dropped datagram:
+        its query times out, so the layer reads ``unreachable``, and ``live_error`` says
+        why.
+        """
         assert self._sock is not None, "MixLayer used before start()"
-        self._sock.sendto(encode_message(address, args), self.live)
+        try:
+            self._sock.sendto(encode_message(address, args), self.live)
+        except OSError as e:
+            self._last_error = f"send to {self.live[0]}:{self.live[1]} failed: {e}"
 
     def _inflight_live(self, address: str, now: float) -> bool:
         sent = self._inflight.get(address)
@@ -271,21 +299,27 @@ class MixLayer:
             self._send(address, args)
 
     def _query(
-        self, address: str, args: list[OSCArg] | tuple[OSCArg, ...] = ()
+        self,
+        address: str,
+        args: list[OSCArg] | tuple[OSCArg, ...] = (),
+        timeout: float | None = None,
     ) -> list[OSCArg] | None:
-        """Send a query and wait for its own reply. None if Live doesn't answer in time."""
+        """Send a query and wait for its own reply. None if Live doesn't answer in time.
+
+        ``timeout`` (default ``Timings.confirm_timeout``) bounds each wait: for an
+        earlier query on the address to clear, then for the reply.
+        """
+        wait = self.t.confirm_timeout if timeout is None else timeout
         with self._cv:
             # One query per address in flight: wait out the poller's (or another command's).
-            self._cv.wait_for(
-                lambda: not self._inflight_live(address, self.clock()), self.t.confirm_timeout
-            )
+            self._cv.wait_for(lambda: not self._inflight_live(address, self.clock()), wait)
             slot = self._slots.get(address)
             seq0 = slot.seq if slot else 0
             self._inflight[address] = self.clock()
             self._send(address, args)
             got = self._cv.wait_for(
                 lambda: (s := self._slots.get(address)) is not None and s.seq > seq0,
-                self.t.confirm_timeout,
+                wait,
             )
             if not got:
                 self._inflight.pop(address, None)
@@ -427,7 +461,7 @@ class MixLayer:
             loop_length = self._value(LOOP_LENGTH)
             return {
                 "live": "ok" if reachable else "unreachable",
-                "reason": None if reachable else UNREACHABLE_REASON,
+                "reason": None if reachable else self.unreachable_reason,
                 "playing": bool(playing) if playing is not None else None,
                 "beat": float(beat) if beat is not None else None,
                 "tempo": float(tempo) if tempo is not None else None,
@@ -484,7 +518,7 @@ class MixLayer:
         return CommandResult(status, reason, self.snapshot())
 
     def _unreachable(self) -> CommandResult:
-        return self._result("unreachable", UNREACHABLE_REASON)
+        return self._result("unreachable", self.unreachable_reason)
 
     def _unconfirmed(self, detail: str = "") -> CommandResult:
         reason = "no confirmation from Live" + (f": {detail}" if detail else "")
