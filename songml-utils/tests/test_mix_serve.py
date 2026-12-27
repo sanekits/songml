@@ -73,7 +73,7 @@ def post(cls, path: str, payload: object, raw: bytes | None = None) -> tuple[int
 
 
 def state(cls) -> dict:
-    status, body = get(cls, f"/api/mix/state?token={TOKEN}")
+    status, body = get(cls, f"/api/mix/state?token={TOKEN}&room=mixroom")
     assert status == 200
     data = json.loads(body)
     assert data["ok"] is True
@@ -102,18 +102,18 @@ def served(tmp_path) -> Iterator[Served]:
 @pytest.mark.parametrize("command", ["play", "stop", "locate", "mute", "loop", "brace"])
 def test_commands_404_without_mixroom(tmp_path, command) -> None:
     cls = _make_handler(tmp_path, bars_per_row=8, write_token=TOKEN)
-    status, _ = post(cls, f"/api/mix/{command}", {"token": TOKEN})
+    status, _ = post(cls, f"/api/mix/{command}", {"token": TOKEN, "room": "mixroom"})
     assert status == 404
 
 
 def test_state_404_without_mixroom(tmp_path) -> None:
     cls = _make_handler(tmp_path, bars_per_row=8, write_token=TOKEN)
-    assert get(cls, f"/api/mix/state?token={TOKEN}")[0] == 404
+    assert get(cls, f"/api/mix/state?token={TOKEN}&room=mixroom")[0] == 404
 
 
 def test_unknown_mix_command_404(served) -> None:
     _, _, cls = served
-    assert post(cls, "/api/mix/record", {"token": TOKEN})[0] == 404
+    assert post(cls, "/api/mix/record", {"token": TOKEN, "room": "mixroom"})[0] == 404
 
 
 # -- token ---------------------------------------------------------------------------
@@ -154,7 +154,7 @@ def test_bad_bodies(served) -> None:
     assert post(cls, "/api/mix/play", None, raw=b"not json")[0] == 400
     assert post(cls, "/api/mix/play", None, raw=b"[1]")[0] == 400
     assert post(cls, "/api/mix/play", None, raw=b"")[0] == 413
-    big = json.dumps({"token": TOKEN, "pad": "x" * 5000}).encode()
+    big = json.dumps({"token": TOKEN, "room": "mixroom", "pad": "x" * 5000}).encode()
     assert post(cls, "/api/mix/play", None, raw=big)[0] == 413
 
 
@@ -174,14 +174,14 @@ def test_state_reports_live(served) -> None:
 
 def test_play_then_refused(served) -> None:
     fake, _, cls = served
-    status, body = post(cls, "/api/mix/locate", {"token": TOKEN, "beat": 32.0})
+    status, body = post(cls, "/api/mix/locate", {"token": TOKEN, "room": "mixroom", "beat": 32.0})
     assert (status, body["ok"]) == (200, True)
     assert body["state"]["beat"] == pytest.approx(32.0)
-    status, body = post(cls, "/api/mix/play", {"token": TOKEN})
+    status, body = post(cls, "/api/mix/play", {"token": TOKEN, "room": "mixroom"})
     assert (status, body["status"]) == (200, "ok")
     assert body["state"]["playing"] is True
     assert fake.position() >= 32.0  # play-then-locate: started from the located bar
-    status, body = post(cls, "/api/mix/play", {"token": TOKEN})
+    status, body = post(cls, "/api/mix/play", {"token": TOKEN, "room": "mixroom"})
     assert (status, body["status"]) == (409, "refused")
     assert "never retriggers" in body["error"]
     assert body["state"]["playing"] is True
@@ -189,10 +189,10 @@ def test_play_then_refused(served) -> None:
 
 def test_stop_then_refused(served) -> None:
     _, _, cls = served
-    assert post(cls, "/api/mix/play", {"token": TOKEN})[0] == 200
-    status, body = post(cls, "/api/mix/stop", {"token": TOKEN})
+    assert post(cls, "/api/mix/play", {"token": TOKEN, "room": "mixroom"})[0] == 200
+    status, body = post(cls, "/api/mix/stop", {"token": TOKEN, "room": "mixroom"})
     assert (status, body["ok"], body["state"]["playing"]) == (200, True, False)
-    status, body = post(cls, "/api/mix/stop", {"token": TOKEN})
+    status, body = post(cls, "/api/mix/stop", {"token": TOKEN, "room": "mixroom"})
     assert (status, body["status"]) == (409, "refused")
     assert "already stopped" in body["error"]
 
@@ -200,15 +200,17 @@ def test_stop_then_refused(served) -> None:
 def test_locate_refusals(served) -> None:
     _, _, cls = served
     for bad in [-1, "8", None, True]:
-        status, body = post(cls, "/api/mix/locate", {"token": TOKEN, "beat": bad})
+        status, body = post(
+            cls, "/api/mix/locate", {"token": TOKEN, "room": "mixroom", "beat": bad}
+        )
         assert (status, body["status"]) == (409, "refused"), bad
 
 
 def test_locate_while_playing(served) -> None:
     """songml#41: the locate route seeks while playing too."""
     fake, _, cls = served
-    assert post(cls, "/api/mix/play", {"token": TOKEN})[0] == 200
-    status, body = post(cls, "/api/mix/locate", {"token": TOKEN, "beat": 32.0})
+    assert post(cls, "/api/mix/play", {"token": TOKEN, "room": "mixroom"})[0] == 200
+    status, body = post(cls, "/api/mix/locate", {"token": TOKEN, "room": "mixroom", "beat": 32.0})
     assert (status, body["ok"]) == (200, True), body
     assert body["state"]["playing"] is True
     assert fake.position() >= 32.0
@@ -217,12 +219,16 @@ def test_locate_while_playing(served) -> None:
 def test_mute_and_unmute(served) -> None:
     fake, _, cls = served
     status, body = post(
-        cls, "/api/mix/mute", {"token": TOKEN, "index": 1, "name": "Bite piano", "mute": True}
+        cls,
+        "/api/mix/mute",
+        {"token": TOKEN, "room": "mixroom", "index": 1, "name": "Bite piano", "mute": True},
     )
     assert (status, body["ok"]) == (200, True)
     assert fake.song.tracks[1].mute is True
     status, body = post(
-        cls, "/api/mix/mute", {"token": TOKEN, "index": 1, "name": "Bite piano", "mute": False}
+        cls,
+        "/api/mix/mute",
+        {"token": TOKEN, "room": "mixroom", "index": 1, "name": "Bite piano", "mute": False},
     )
     assert (status, body["ok"]) == (200, True)
     assert fake.song.tracks[1].mute is False
@@ -231,7 +237,9 @@ def test_mute_and_unmute(served) -> None:
 def test_mute_stale_name_refused(served) -> None:
     fake, _, cls = served
     status, body = post(
-        cls, "/api/mix/mute", {"token": TOKEN, "index": 1, "name": "Old name", "mute": True}
+        cls,
+        "/api/mix/mute",
+        {"token": TOKEN, "room": "mixroom", "index": 1, "name": "Old name", "mute": True},
     )
     assert (status, body["status"]) == (409, "refused")
     assert "reload the page" in body["error"]
@@ -240,10 +248,12 @@ def test_mute_stale_name_refused(served) -> None:
 
 def test_brace_and_loop_routes(served) -> None:
     fake, _, cls = served
-    status, body = post(cls, "/api/mix/brace", {"token": TOKEN, "start": 4, "length": 8})
+    status, body = post(
+        cls, "/api/mix/brace", {"token": TOKEN, "room": "mixroom", "start": 4, "length": 8}
+    )
     assert (status, body["ok"]) == (200, True)
     assert body["state"]["loop"] == {"on": True, "start": 4.0, "length": 8.0}
-    status, body = post(cls, "/api/mix/loop", {"token": TOKEN, "on": False})
+    status, body = post(cls, "/api/mix/loop", {"token": TOKEN, "room": "mixroom", "on": False})
     assert (status, body["ok"]) == (200, True)
     assert body["state"]["loop"] == {"on": False, "start": 4.0, "length": 8.0}
     assert fake.song.loop is False
@@ -252,10 +262,10 @@ def test_brace_and_loop_routes(served) -> None:
 
 def test_brace_and_loop_refusals(served) -> None:
     fake, _, cls = served
-    status, body = post(cls, "/api/mix/brace", {"token": TOKEN, "start": 4})
+    status, body = post(cls, "/api/mix/brace", {"token": TOKEN, "room": "mixroom", "start": 4})
     assert (status, body["status"]) == (409, "refused")
     assert body["error"].startswith("length must be")
-    status, body = post(cls, "/api/mix/loop", {"token": TOKEN, "on": 1})
+    status, body = post(cls, "/api/mix/loop", {"token": TOKEN, "room": "mixroom", "on": 1})
     assert (status, body["status"]) == (409, "refused")
     assert fake.song.loop is False
 
@@ -265,7 +275,9 @@ def test_unconfirmed_is_504(served) -> None:
     with fake.lock:
         fake.ignore.add("/live/track/get/mute")
     status, body = post(
-        cls, "/api/mix/mute", {"token": TOKEN, "index": 0, "name": "Mic 1", "mute": True}
+        cls,
+        "/api/mix/mute",
+        {"token": TOKEN, "room": "mixroom", "index": 0, "name": "Mic 1", "mute": True},
     )
     assert (status, body["status"]) == (504, "unconfirmed")
     assert body["error"].startswith("no confirmation from Live")
@@ -275,7 +287,7 @@ def test_unreachable_is_502(served) -> None:
     fake, _, cls = served
     with fake.lock:
         fake.silent = True
-    status, body = post(cls, "/api/mix/play", {"token": TOKEN})
+    status, body = post(cls, "/api/mix/play", {"token": TOKEN, "room": "mixroom"})
     assert (status, body["status"]) == (502, "unreachable")
     assert "Live not answering" in body["error"]
     assert wait_until(lambda: state(cls)["live"] == "unreachable")
@@ -299,7 +311,7 @@ def test_garbage_datagram_does_not_kill_receive_loop(served) -> None:
         junk.close()
     assert wait_until(lambda: (layer.snapshot()["live_error"] or "").startswith("bad datagram"))
     assert all(th.is_alive() for th in layer._threads)
-    status, body = post(cls, "/api/mix/locate", {"token": TOKEN, "beat": 8})
+    status, body = post(cls, "/api/mix/locate", {"token": TOKEN, "room": "mixroom", "beat": 8})
     assert (status, body["ok"]) == (200, True)
 
 
@@ -308,11 +320,15 @@ def test_mute_confirms_int_reply(served) -> None:
     with fake.lock:
         fake.int_mutes = True
     status, body = post(
-        cls, "/api/mix/mute", {"token": TOKEN, "index": 2, "name": "Ballroom Blues", "mute": True}
+        cls,
+        "/api/mix/mute",
+        {"token": TOKEN, "room": "mixroom", "index": 2, "name": "Ballroom Blues", "mute": True},
     )
     assert (status, body["ok"]) == (200, True)
     status, body = post(
-        cls, "/api/mix/mute", {"token": TOKEN, "index": 2, "name": "Ballroom Blues", "mute": False}
+        cls,
+        "/api/mix/mute",
+        {"token": TOKEN, "room": "mixroom", "index": 2, "name": "Ballroom Blues", "mute": False},
     )
     assert (status, body["ok"]) == (200, True)
 
@@ -521,7 +537,7 @@ def test_panel_has_track_drawer_not_tray() -> None:
     assert "localStorage.removeItem('songml.mix.expanded')" in page
     # The tree comes from the parent index, and the drawer's state is never persisted.
     assert "t.group" in page and "t.grouped" not in page
-    assert "var KEY_TREE = 'songml.mix.tree.v1';" in page
+    assert "room === 'mixroom' ? 'songml.mix.tree.v1'" in page
     # Rows wrap full names: no line clamp anywhere.
     assert "line-clamp" not in page
 
@@ -662,7 +678,7 @@ def test_notes_store_failures_are_loud() -> None:
     assert "menuReset.hidden = !notesLocked;" in page
     assert "if (!window.confirm('The saved bar notes" in page
     # The strip shows the standing problem after Live's own conditions.
-    assert "(statusMsg || syncMsg || notesProblem)" in page
+    assert "(statusMsg || syncMsg || roomNote || notesProblem)" in page
 
 
 def test_note_indicator_and_tip() -> None:

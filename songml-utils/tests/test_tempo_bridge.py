@@ -1,7 +1,8 @@
 """Tempo bridge (songml#45): fake AbletonOSC on both ends, over real loopback UDP.
 
-The mixroom end is a ``MixLayer`` on a fake; the studio end is a second fake that the
-``StudioLink`` sets and reads. ``step()`` is driven by hand so each test controls when the
+The mixroom end is a ``MixLayer`` on a fake; the studio end is a second fake behind the
+studio's own ``MixLayer`` (songml#49: the panel's Studio target), which the ``StudioLink``
+sets and reads through: one owner for the studio reply port. ``step()`` is driven by hand so each test controls when the
 bridge polls. One test runs the bridge's own thread.
 """
 
@@ -11,7 +12,7 @@ import errno
 import socket
 from collections.abc import Iterator
 from dataclasses import dataclass
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import pytest
 
@@ -49,6 +50,7 @@ class Bridge:
     mixroom: FakeAbletonOSC
     studio: FakeAbletonOSC
     layer: MixLayer
+    studio_layer: MixLayer
     bridge: TempoBridge
     logs: list[str]
 
@@ -71,15 +73,21 @@ def _bridge(*, run_thread: bool = False, timings: Timings = FAST) -> Iterator[Br
     studio = FakeAbletonOSC(FakeSong(tempo=100.0), reply_port=studio_reply).start()
     layer = MixLayer(live=mixroom.address, bind=("127.0.0.1", mix_reply), timings=timings)
     layer.start()
+    studio_layer = MixLayer(
+        live=studio.address,
+        bind=("127.0.0.1", studio_reply),
+        timings=timings,
+        room="studio",
+        port_taken=StudioPortTaken,
+    ).start()
     logs: list[str] = []
-    link = StudioLink(live=studio.address, bind=("127.0.0.1", studio_reply), confirm_timeout=0.2)
+    link = StudioLink(studio_layer, confirm_timeout=0.2)
     bridge = TempoBridge(layer, link, interval=0.02, log=logs.append)
     if run_thread:
         bridge.start()
-    else:
-        link.start()
-    yield Bridge(mixroom, studio, layer, bridge, logs)
+    yield Bridge(mixroom, studio, layer, studio_layer, bridge, logs)
     bridge.close()
+    studio_layer.close()
     layer.close()
     mixroom.close()
     studio.close()
@@ -228,9 +236,14 @@ def test_studio_port_taken_exits_loudly() -> None:
     holder = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     holder.bind(("127.0.0.1", 0))
     try:
-        link = StudioLink(live=("127.0.0.1", 9), bind=holder.getsockname())
+        layer = MixLayer(
+            live=("127.0.0.1", 9),
+            bind=holder.getsockname(),
+            room="studio",
+            port_taken=StudioPortTaken,
+        )
         with pytest.raises(StudioPortTaken) as exc:
-            link.start()
+            layer.start()
         assert str(holder.getsockname()[1]) in str(exc.value.code)
     finally:
         holder.close()
@@ -261,7 +274,7 @@ def test_parse_studio_rejects(spec: str) -> None:
 # -- songml-serve --studio -----------------------------------------------------------------
 
 
-def _run_main(argv: list[str], bridge_start_error: BaseException | None = None):
+def _run_main(argv: list[str], studio_start_error: BaseException | None = None):
     with (
         patch("songml_utils.web_server.ThreadingHTTPServer") as srv_cls,
         patch("songml_utils.web_server.MixLayer") as mix_cls,
@@ -271,28 +284,38 @@ def _run_main(argv: list[str], bridge_start_error: BaseException | None = None):
         patch("sys.argv", ["songml-serve", *argv]),
     ):
         srv_cls.return_value.serve_forever.side_effect = KeyboardInterrupt()
-        mix = mix_cls.return_value
-        mix.live, mix.bind = ("127.0.0.1", 11000), ("127.0.0.1", 11001)
+        order: list[str] = []
+        # The first MixLayer built is the mixroom's, the second the studio's (songml#49).
+        layers: list[Mock] = []
+
+        def make_layer(**kw):
+            layer = Mock(spec=MixLayer)
+            layer.live = kw.get("live", ("127.0.0.1", 11000))
+            layer.bind = kw.get("bind", ("127.0.0.1", 11001))
+            name = kw.get("room", "mixroom")
+            layer.close.side_effect = lambda: order.append(name)
+            if name == "studio" and studio_start_error is not None:
+                layer.start.side_effect = studio_start_error
+            layers.append(layer)
+            return layer
+
+        mix_cls.side_effect = make_layer
         bridge = bridge_cls.return_value
         bridge.studio.live, bridge.studio.bind = ("127.0.0.1", 11000), ("127.0.0.1", 11001)
-        order: list[str] = []
         bridge.close.side_effect = lambda: order.append("bridge")
-        mix.close.side_effect = lambda: order.append("mix")
-        if bridge_start_error is not None:
-            bridge.start.side_effect = bridge_start_error
         rc = main()
-        return rc, mix_cls, bridge_cls, order
+        return rc, mix_cls, layers, bridge_cls, order
 
 
 def test_main_studio_needs_mixroom(tmp_path, capsys) -> None:
-    rc, _mix, bridge_cls, _ = _run_main(["--root", str(tmp_path), "--studio", "127.0.0.1"])
+    rc, _mix, _layers, bridge_cls, _ = _run_main(["--root", str(tmp_path), "--studio", "127.0.0.1"])
     assert rc == 1
     assert "--studio needs --mixroom" in capsys.readouterr().err
     bridge_cls.assert_not_called()
 
 
 def test_main_studio_bad_spec(tmp_path, capsys) -> None:
-    rc, _mix, bridge_cls, _ = _run_main(
+    rc, _mix, _layers, bridge_cls, _ = _run_main(
         ["--root", str(tmp_path), "--mixroom", "--studio", "host:abc"]
     )
     assert rc == 1
@@ -301,17 +324,28 @@ def test_main_studio_bad_spec(tmp_path, capsys) -> None:
 
 
 def test_main_studio_starts_bridge_and_closes_it_before_the_layer(tmp_path, capsys) -> None:
-    rc, mix_cls, bridge_cls, order = _run_main(
+    rc, mix_cls, layers, bridge_cls, order = _run_main(
         ["--root", str(tmp_path), "--mixroom", "--studio", "127.0.0.1:11000"]
     )
     assert rc == 0
-    assert bridge_cls.call_args[0][0] is mix_cls.return_value
+    mix, studio = layers
+    assert bridge_cls.call_args[0][0] is mix
     link = bridge_cls.call_args[0][1]
-    assert link.live == ("127.0.0.1", 11000)
-    assert link.bind == ("127.0.0.1", REPLY_PORT)
+    # The bridge speaks through the studio's mix layer, which holds the reply port.
+    assert link.layer is studio
+    assert mix_cls.call_args_list[1].kwargs == {
+        "live": ("127.0.0.1", 11000),
+        "bind": ("127.0.0.1", REPLY_PORT),
+        "room": "studio",
+        "port_taken": StudioPortTaken,
+    }
+    studio.start.assert_called_once()
     bridge_cls.return_value.start.assert_called_once()
-    assert order == ["bridge", "mix"]  # no bridge read left in flight on the mix socket
-    assert "Tempo bridge:   mixroom -> studio 127.0.0.1:11000" in capsys.readouterr().out
+    # No bridge read left in flight on either socket when the layers close.
+    assert order == ["bridge", "studio", "mixroom"]
+    out = capsys.readouterr().out
+    assert "Tempo bridge:   mixroom -> studio 127.0.0.1:11000" in out
+    assert "Studio:         panel target (AbletonOSC 127.0.0.1:11000" in out
 
 
 def test_main_studio_unroutable_still_serves_and_says_why(tmp_path, capsys) -> None:
@@ -321,18 +355,20 @@ def test_main_studio_unroutable_still_serves_and_says_why(tmp_path, capsys) -> N
         "songml_utils.web_server.reply_bind_for",
         side_effect=OSError(errno.ENETUNREACH, "Network is unreachable"),
     ):
-        rc, mix_cls, bridge_cls, order = _run_main(
+        rc, mix_cls, layers, bridge_cls, order = _run_main(
             ["--root", str(tmp_path), "--mixroom", "--studio", "192.0.2.7"]
         )
     assert rc == 0
     bridge_cls.assert_not_called()
-    mix_cls.return_value.start.assert_called_once()
-    assert order == ["mix"]
+    assert len(layers) == 1  # no studio layer either: no reply address to bind
+    layers[0].start.assert_called_once()
+    assert order == ["mixroom"]
     out, err = capsys.readouterr()
-    assert "tempo bridge DISABLED: no route to studio 192.0.2.7:11000" in err
+    assert "tempo bridge and studio target DISABLED: no route to studio 192.0.2.7:11000" in err
     assert "Network is unreachable" in err
     assert "restart songml-serve to retry" in err
     assert "Tempo bridge:   DISABLED: no route to studio 192.0.2.7:11000" in out
+    assert "Studio:         DISABLED: no route to studio 192.0.2.7:11000" in out
     assert "SongML server:" in out  # the panel serves
 
 
@@ -342,12 +378,12 @@ def test_main_studio_port_taken_still_exits_loudly(tmp_path) -> None:
     with pytest.raises(StudioPortTaken):
         _run_main(
             ["--root", str(tmp_path), "--mixroom", "--studio", "127.0.0.1"],
-            bridge_start_error=taken,
+            studio_start_error=taken,
         )
 
 
 def test_main_without_studio_has_no_bridge(tmp_path, capsys) -> None:
-    rc, _mix, bridge_cls, _ = _run_main(["--root", str(tmp_path), "--mixroom"])
+    rc, _mix, _layers, bridge_cls, _ = _run_main(["--root", str(tmp_path), "--mixroom"])
     assert rc == 0
     bridge_cls.assert_not_called()
     assert "Tempo bridge:   disabled" in capsys.readouterr().out
