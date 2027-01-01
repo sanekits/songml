@@ -33,6 +33,13 @@ Shape:
 * **Locate works stopped or playing** (songml#41). Stopped, it confirms when Live reads
   the target back. Playing, the position is moving, so it uses Play's check: re-send the
   locate until a read sees the target and a later one sees Live moving on from it.
+* **A locate while recording ends the take** (songml#55, bisect against the real studio
+  Live, 2026-12-31): with ``record_mode`` on, any ``set/current_song_time`` after playback
+  starts drops the flag, even one to the position Live is already at. So while Live reads
+  ``record_mode`` on, Play sends no locate at all: no mute burst either (there is no jump
+  to silence), just ``continue_playing``, confirmed on movement alone. Where Live starts is
+  then its own resume point; if that isn't the stopped position, Play says so and never
+  corrects it mid-take. A locate while playing and armed is refused.
 
 Positions are Live beats (quarter notes) throughout. Chart-bar arithmetic belongs to the
 page (design §6), never here.
@@ -115,6 +122,10 @@ PLAY_LOCATE_RETRY_S = 0.05
 # before the transport runs (songml#39: Play started at Live's insert marker, bar 85).
 # Play re-reads after this long and needs the position to have moved on from the target.
 PLAY_CONFIRM_GAP_S = 0.05
+# songml#55: a locate while playing with record_mode on ends the take in Live.
+ARMED_LOCATE_REASON = (
+    "record armed: stop or disarm to move the playhead (a locate while recording ends the take)"
+)
 # After Live confirms the position, hold the jump mutes this long so audio Live already
 # rendered from the old position drains before the tracks come back.
 PLAY_UNMUTE_DELAY_S = 0.05
@@ -533,7 +544,10 @@ class MixLayer:
         return self._result("unconfirmed", reason)
 
     def play(self) -> CommandResult:
-        """Start playback from the position Live shows while stopped (play-then-locate)."""
+        """Start playback from the position Live shows while stopped (play-then-locate).
+
+        While record-armed (songml#55) it only starts: see ``_play_armed``.
+        """
         playing = self._query("/live/song/get/is_playing")
         if playing is None:
             return self._unreachable()
@@ -544,6 +558,13 @@ class MixLayer:
         if target_r is None or tempo_r is None:
             return self._unreachable()
         target, tempo = float(target_r[0]), float(tempo_r[0])
+        # Read fresh, not from the poll: arming in Live a moment ago must count, or the
+        # locate below would end the take it just armed.
+        armed = self._query(RECORD_MODE)
+        if armed is None:
+            return self._unreachable()
+        if armed[0]:
+            return self._play_armed(target, tempo)
         count = self._query(NUM_TRACKS)
         if count is None:
             return self._unreachable()
@@ -588,6 +609,53 @@ class MixLayer:
                 return ""
         listed = ", ".join(names[i] for i in still)
         return f"Play muted tracks for the jump and could not confirm unmuting: {listed}"
+
+    def _play_armed(self, target: float, tempo: float) -> CommandResult:
+        """Play while ``record_mode`` is on: start, and confirm on movement alone (#55).
+
+        No locate goes out after the start (it would end the take), so Live records from
+        its own resume point. The check is #39's without the re-send: a read while the
+        transport is still starting can show the stopped position, so only a later read
+        moving on from an earlier one counts, and that later read is judged against
+        ``target``. Elsewhere is reported, never corrected.
+        """
+        sent = self.clock()
+        self._send("/live/song/continue_playing")
+        reason = "Live is still stopped"
+        for attempt in range(PLAY_LOCATE_TRIES):
+            if attempt:
+                time.sleep(PLAY_LOCATE_RETRY_S)
+            playing = self._query("/live/song/get/is_playing")
+            pos_r = self._query("/live/song/get/current_song_time")
+            if playing is None or pos_r is None:
+                return self._unconfirmed()
+            if not playing[0]:
+                reason = "Live is still stopped"
+                continue
+            time.sleep(PLAY_CONFIRM_GAP_S)
+            again = self._query("/live/song/get/current_song_time")
+            if again is None:
+                return self._unconfirmed()
+            pos, later = float(pos_r[0]), float(again[0])
+            if later <= pos:
+                reason = f"Live reads beat {later:.2f} but its transport isn't moving"
+                continue
+            record = self._query(RECORD_MODE)
+            if record is None:
+                return self._unconfirmed()
+            if not record[0]:
+                return self._result(
+                    "unconfirmed", "Live is playing but dropped record_mode: not recording"
+                )
+            reach = tempo / 60.0 * (self.clock() - sent) + PLAY_POSITION_SLACK
+            if target - LOCATE_TOLERANCE <= later <= target + reach:
+                return self._result("ok")
+            return self._result(
+                "unconfirmed",
+                f"recording from Live's own start point, not beat {target:.2f} (Live read "
+                f"beat {later:.2f}): a locate now would end the take",
+            )
+        return self._unconfirmed(reason)
 
     def _play_then_locate(self, target: float, tempo: float) -> CommandResult:
         self._send("/live/song/continue_playing")
@@ -672,6 +740,12 @@ class MixLayer:
         if playing[0]:
             # A seek while playing (Les, 2026-12-20, #41). The position is moving, so the
             # check is Play's: seen at the target, then moving on from it.
+            # songml#55: while recording, a locate ends the take. Read fresh.
+            armed = self._query(RECORD_MODE)
+            if armed is None:
+                return self._unreachable()
+            if armed[0]:
+                return self._result("refused", ARMED_LOCATE_REASON)
             tempo_r = self._query("/live/song/get/tempo")
             if tempo_r is None:
                 return self._unreachable()
@@ -742,8 +816,8 @@ class MixLayer:
         return self._unconfirmed(reason)
 
     # -- record arm (songml#53) --------------------------------------------------------
-    # The global Arrangement Record flag. Play stays the ordinary Play: Live records because
-    # the flag is set. Live accepts the flag while playing, so it isn't guarded on the
+    # The global Arrangement Record flag. Live records because the flag is set; Play only
+    # changes in that it sends no locate while it's on (songml#55). Live accepts the flag while playing, so it isn't guarded on the
     # transport; the set re-reads until Live reports what was sent, as the loop does.
 
     def set_record_mode(self, on: object) -> CommandResult:

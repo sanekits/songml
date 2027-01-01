@@ -1875,8 +1875,9 @@ _MIX_JS = """
     schedule(drawerOpen || (state && state.playing === true) ? 250 : 1000);
   }
 
-  async function command(name, body, btn) {
-    if (busy) return;
+  async function command(name, body, btn) {  // resolves to the reply, or null
+    if (busy) return null;
+    var data = null;
     busy = true;
     cmdGen++;
     if (btn) btn.classList.add('busy');
@@ -1889,7 +1890,7 @@ _MIX_JS = """
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(payload)
       });
-      var data = await resp.json();
+      data = await resp.json();
       if (data.state) {  // the re-read state, whatever the outcome
         state = data.state;
         adopt(state, performance.now());
@@ -1905,6 +1906,7 @@ _MIX_JS = """
     drawRoom();
     render();
     schedule(0);  // pick up the 4 Hz rate at once after Play
+    return data;
   }
 
   async function panelLocate(beat, btn) {
@@ -1932,10 +1934,22 @@ _MIX_JS = """
 
   // Buttons act on click, which fires only when the press is released inside the
   // target: a finger sliding off cancels (§4.1).
-  function onPlay() {
+  async function onPlay() {
     setPaused(false);  // Play resumes follow (§4.2)
     setDrawer(false);  // Les has set his mutes (tree design §6.2); Stop leaves it open
-    command('play', null, playBtn);
+    var s = state, from = s && s.record_mode === true && s.playing === false ? s.beat : null;
+    var data = await command('play', null, playBtn);
+    // Armed Play (#55) sends no locate, since one would end the take, so Live records from
+    // its own resume point. When that isn't the bar Les chose, say where, in bars, and
+    // leave it up longer than a routine failure: he is playing by now.
+    var t = data && data.state;
+    if (from === null || !data || data.status !== 'unconfirmed' || !t) return;
+    if (t.playing !== true || t.record_mode !== true || t.beat === null) return;
+    var len = barLen(t);
+    if (len === null) return;
+    flash('Recording from Live bar ' + (Math.floor(t.beat / len) + 1) + ', not bar ' +
+          (Math.floor(from / len) + 1) + ' (Live starts where it last stopped): ' +
+          'a locate now would end the take', 8000);
   }
   function onStop() { command('stop', null, stopBtn); }
   playBtn.addEventListener('click', onPlay);

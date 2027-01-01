@@ -19,6 +19,11 @@ things the M0 spike found on the real rig (sanekits/songml#14, 2026-11-22):
   isn't running: ``current_song_time`` still reads the stopped value, and a locate is
   dropped like a stopped one (it reads back, then the transport starts from Live's own
   start point anyway).
+* **A locate while recording ends the take** (songml#55, bisect on the real studio Live,
+  2026-12-31). A ``set/current_song_time`` received while playing (including while the
+  transport is still starting) with ``record_mode`` on drops ``record_mode`` and counts one
+  in ``takes_ended``, even when it targets the current position. Not modelled: a locate
+  while stopped (unverified on the rig).
 * **A reply to an unheld 11001 kills the receive loop** (WinError 10054 on Windows).
   Before every reply the fake checks that the reply port is held; if it isn't, the fake
   stops answering for good and records ``dead_reason``.
@@ -115,6 +120,8 @@ class FakeAbletonOSC:
         self.start_latency = 0.0
         # The next N locates sent while the transport runs are lost (songml#41 fault).
         self.drop_playing_locates = 0
+        # Takes ended by a locate while playing with record_mode on (songml#55).
+        self.takes_ended = 0
         self.dead_reason: str | None = None
         self.received: list[tuple[str, list[OSCArg]]] = []
         self._sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
@@ -213,6 +220,10 @@ class FakeAbletonOSC:
             return []
         if address == "/live/song/set/current_song_time":
             beat = float(args[0])
+            if s.playing and s.record_mode:
+                # songml#55: Live ends the take and drops the flag, whatever the target.
+                s.record_mode = False
+                self.takes_ended += 1
             if s.playing and self.clock() < s.play_t0:
                 # Rig M2: the transport isn't running yet. The locate reads back like a
                 # stopped one and is lost when the transport starts (songml#39).
