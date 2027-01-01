@@ -364,6 +364,13 @@ _MIX_CSS = """
 #songml-mix .mix-play,#songml-mix .mix-stop{min-width:72px;min-height:56px;font-size:20px;font-weight:700}
 #songml-mix .mix-play{background:#0b8043}
 #songml-mix .mix-stop{background:#a50e0e}
+/* Record arm (songml#53): the box and the orange Play show Live's record_mode read-back. */
+#songml-mix .mix-play.armed{background:#e8710a}
+.mix-arm{display:flex;align-items:center;gap:8px;min-height:56px;padding:0 10px;
+  border-radius:8px;background:#3c4043;cursor:pointer}
+.mix-arm input{width:26px;height:26px;margin:0;accent-color:#e8710a;cursor:inherit}
+.mix-arm.off{opacity:.35;cursor:default}
+#songml-mix .mix-arm.busy{outline:3px solid #fbbc04}
 .mix-pos{font-size:22px;font-weight:700;font-variant-numeric:tabular-nums;min-width:7.5em}
 .mix-meta{color:#bdc1c6;font-variant-numeric:tabular-nums}
 .mix-live{display:flex;align-items:center;gap:6px;color:#bdc1c6}
@@ -514,6 +521,7 @@ _MIX_JS = """
   var homeBtn = $('mix-home'), prevBtn = $('mix-prev'), nextBtn = $('mix-next');
   var followBtn = $('mix-follow');
   var loopBtn = $('mix-loop'), braceBtn = $('mix-brace');
+  var armEl = $('mix-arm'), armBox = armEl.querySelector('input');
   var drawer = $('mix-drawer'), tree = $('mix-tree'), dfoot = $('mix-dfoot');
   var dcloseBtn = $('mix-dclose'), dtitle = $('mix-dtitle');
   var hideBtn = $('mix-hide'), showAllBtn = $('mix-showall');
@@ -978,6 +986,28 @@ _MIX_JS = """
     if (!whole) return 'Loop beats ' + (+lp.start.toFixed(2)) + '+' + (+lp.length.toFixed(2));
     a = Math.round(a) + 1; n = Math.round(n);
     return 'Loop ' + (n === 1 ? 'bar ' + a : a + '\\u2013' + (a + n - 1));
+  }
+
+  // Record arm (#53): the box is Live's record_mode, never the click. A click asks Live
+  // for the other state and puts the box back at once; only the read-back (the command's
+  // re-read, or the next poll) ticks it, and only a read-back of true turns Play orange.
+  // Arming in Live shows here on the next poll. Pressing Play stays the ordinary Play.
+  armBox.addEventListener('click', function (e) {
+    e.preventDefault();
+    armBox.blur();  // a focused box would swallow Space
+    var s = state;
+    if (busy || !s || s.live !== 'ok' || typeof s.record_mode !== 'boolean') return;
+    command('record', { on: !s.record_mode }, armEl);
+  });
+
+  function drawArm(s) {
+    var known = !!s && s.live === 'ok' && typeof s.record_mode === 'boolean';
+    var armed = known && s.record_mode === true;
+    armBox.checked = armed;
+    armBox.disabled = busy || !known;
+    armEl.classList.toggle('off', !known);
+    playBtn.classList.toggle('armed', armed);
+    playBtn.setAttribute('aria-label', armed ? 'Play (record armed)' : 'Play');
   }
 
   function drawLoop(s) {  // the Loop button and the brace on the bar cells
@@ -1709,6 +1739,7 @@ _MIX_JS = """
       [playBtn, stopBtn, homeBtn, prevBtn, nextBtn].forEach(function (b) { b.disabled = true; });
       drawMutes();  // greys the rows; the tree stays, built from the last state read (§7)
       drawLoop(null);
+      drawArm(null);
       syncUpdated();
       return;
     }
@@ -1730,6 +1761,7 @@ _MIX_JS = """
     document.body.classList.toggle('sync-tap', tapState() === '');
     drawMutes();
     drawLoop(s);
+    drawArm(up ? s : null);
     syncUpdated();
   }
 
@@ -1987,6 +2019,7 @@ _MIX_HTML = """<div id="songml-mix" role="region" aria-label="Live transport">
 <div class="mix-strip">
 <button type="button" class="mix-play" aria-label="Play" disabled>&#9654;</button>
 <button type="button" class="mix-stop" aria-label="Stop" disabled>&#9632;</button>
+<label class="mix-arm off"><input type="checkbox" disabled> Record arm</label>
 <span class="mix-posctl">
 <button type="button" class="mix-home" disabled>|&#9664; 1.1</button>
 <button type="button" class="mix-prev" disabled>&#9664; bar</button>

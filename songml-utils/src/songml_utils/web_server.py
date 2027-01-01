@@ -118,7 +118,7 @@ _MAX_FILE_OP_BYTES = 4096  # max POST /api/{create,rename,delete} body
 # HTTP status for each mix command outcome (design §3.3, §4.2). Every response carries
 # the re-read state, so the page shows what Live reports whatever the outcome.
 _MIX_STATUS_HTTP = {"ok": 200, "refused": 409, "unconfirmed": 504, "unreachable": 502}
-_MIX_COMMANDS = ("play", "stop", "locate", "mute", "loop", "brace")
+_MIX_COMMANDS = ("play", "stop", "locate", "mute", "loop", "brace", "record")
 # The rooms a panel can target (songml#49). Every /api/mix/* call names one: the target is
 # the page's, never the server's, so a panel open in each room never fights over it.
 _MIX_ROOMS = ("mixroom", "studio")
@@ -598,8 +598,8 @@ class _Handler(BaseHTTPRequestHandler):
         self._send_json(200, {"ok": True, "state": layer.state()})
 
     def _handle_mix_command(self, command: str):
-        # POST /api/mix/{play,stop,locate,mute,loop,brace} with "token" in the JSON body.
-        # -> {"ok", "status", "error", "state"}; HTTP status from _MIX_STATUS_HTTP.
+        # POST /api/mix/{play,stop,locate,mute,loop,brace,record} with "token" in the
+        # JSON body. -> {"ok", "status", "error", "state"}; HTTP status from _MIX_STATUS_HTTP.
         mix = self._mix_or_404()
         if mix is None:
             return
@@ -618,6 +618,8 @@ class _Handler(BaseHTTPRequestHandler):
             result = mix.locate(payload.get("beat"))
         elif command == "loop":
             result = mix.set_loop(payload.get("on"))
+        elif command == "record":
+            result = mix.set_record_mode(payload.get("on"))
         elif command == "brace":
             result = mix.brace(payload.get("start"), payload.get("length"))
         else:
