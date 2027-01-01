@@ -288,6 +288,24 @@ def test_record_route(served) -> None:
     assert body["state"]["record_mode"] is False
 
 
+def test_armed_routes(served) -> None:
+    """songml#55: armed Play reports Live's own start point; armed seek is refused (409)."""
+    fake, _, cls = served
+    with fake.lock:
+        fake.song.last_stop = 4.0
+        fake.song.record_mode = True
+    status, body = post(cls, "/api/mix/locate", {"token": TOKEN, "room": "mixroom", "beat": 32.0})
+    assert (status, body["ok"]) == (200, True)  # stopped: untouched
+    status, body = post(cls, "/api/mix/play", {"token": TOKEN, "room": "mixroom"})
+    assert (status, body["status"]) == (504, "unconfirmed")
+    assert "own start point" in body["error"]
+    assert body["state"]["playing"] is True and body["state"]["record_mode"] is True
+    status, body = post(cls, "/api/mix/locate", {"token": TOKEN, "room": "mixroom", "beat": 32.0})
+    assert (status, body["status"]) == (409, "refused")
+    assert "a locate while recording ends the take" in body["error"]
+    assert fake.song.record_mode is True and fake.takes_ended == 0
+
+
 def test_unconfirmed_is_504(served) -> None:
     fake, _, cls = served
     with fake.lock:

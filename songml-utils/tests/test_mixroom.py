@@ -7,6 +7,7 @@ pins the real numbers.
 from __future__ import annotations
 
 import os
+import re
 import socket
 import time
 from collections.abc import Callable, Iterator
@@ -740,6 +741,177 @@ def test_record_arm_unreachable(rig: Rig) -> None:
     fake.silent = True
     assert layer.set_record_mode(True).status == "unreachable"
     assert "/live/song/set/record_mode" not in {a for a, _ in fake.received}
+
+
+# -- Play and locate while record-armed (songml#55) ----------------------------------
+# The real studio Live (bisect, 2026-12-31): with record_mode on, any set/current_song_time
+# after playback starts ends the take and drops the flag, even one to Live's own position.
+
+LOCATE = "/live/song/set/current_song_time"
+
+
+def arm(fake: FakeAbletonOSC) -> None:
+    with fake.lock:
+        fake.song.record_mode = True
+
+
+def after_start(fake: FakeAbletonOSC) -> list[tuple[str, list]]:
+    """What the layer sent from the (last) play verb on, polls and reads left out."""
+    with fake.lock:
+        msgs = [(a, list(x)) for a, x in fake.received if not a.startswith("/live/song/get")]
+    starts = [
+        i for i, (a, _) in enumerate(msgs) if a.endswith(("continue_playing", "start_playing"))
+    ]
+    assert starts, "no play verb sent"
+    return msgs[starts[-1] :]
+
+
+def test_fake_locate_while_recording_ends_the_take(rig: Rig) -> None:
+    """The unarmed sequence (continue_playing + locate re-sends) against the new fake."""
+    fake, layer = rig
+    arm(fake)
+    res = layer._play_then_locate(0.0, 120.0)  # the pre-#55 Play, target = Live's own 0
+    assert res.ok, res.reason
+    with fake.lock:
+        assert fake.song.record_mode is False, "the old Play would drop the flag"
+        assert fake.takes_ended == 1
+
+
+def test_fake_locate_while_stopped_keeps_the_flag(rig: Rig) -> None:
+    # Not verified on the rig either way, so not modelled: the stopped locate is untouched.
+    fake, layer = rig
+    arm(fake)
+    assert layer.locate(8).ok
+    assert fake.song.record_mode is True and fake.takes_ended == 0
+
+
+def test_armed_play_sends_no_locate_after_start(rig: Rig) -> None:
+    fake, layer = rig
+    with fake.lock:
+        fake.song.last_stop = fake.song.stopped_time = 16.0  # Les stopped at bar 5
+    arm(fake)
+    res = layer.play()
+    assert res.ok, res.reason
+    assert res.state["playing"] is True and res.state["record_mode"] is True
+    assert after_start(fake) == [("/live/song/continue_playing", [])]
+    assert not [a for a, _ in fake.received if a == "/live/track/set/mute"], "no mute burst"
+    with fake.lock:
+        assert fake.song.record_mode is True and fake.takes_ended == 0
+    assert 16.0 < fake.position() < 18.0
+
+
+def test_armed_play_confirms_through_start_latency(rig: Rig) -> None:
+    """#39's trap without the re-send: a starting transport reads the stopped position."""
+    fake, layer = rig
+    with fake.lock:
+        fake.song.last_stop = fake.song.stopped_time = 16.0
+    fake.start_latency = 0.08
+    arm(fake)
+    res = layer.play()
+    assert res.ok, res.reason
+    assert after_start(fake) == [("/live/song/continue_playing", [])]
+    assert fake.song.record_mode is True
+
+
+@pytest.mark.parametrize("last_stop", [4.0, 80.0])
+@pytest.mark.parametrize("latency", [0.0, 0.08])
+def test_armed_play_reports_lives_start_point(rig: Rig, last_stop: float, latency: float) -> None:
+    """Les taps bar 9 stopped, then Plays armed: Live records from its own resume point.
+
+    Play says so and never corrects it: a locate now would end the take.
+    """
+    fake, layer = rig
+    with fake.lock:
+        fake.song.last_stop = last_stop
+    assert layer.locate(32).ok
+    fake.start_latency = latency
+    arm(fake)
+    res = layer.play()
+    assert res.status == "unconfirmed"
+    assert "recording from Live's own start point" in res.reason, res.reason
+    assert "not beat 32.00" in res.reason and "would end the take" in res.reason
+    read = float(re.search(r"Live read beat ([0-9.]+)", res.reason).group(1))
+    assert last_stop <= read < last_stop + 2.0
+    assert after_start(fake) == [("/live/song/continue_playing", [])]
+    with fake.lock:
+        assert fake.song.record_mode is True and fake.takes_ended == 0
+    assert res.state["record_mode"] is True and res.state["playing"] is True
+
+
+def test_armed_play_reads_the_flag_fresh(rig: Rig) -> None:
+    """Armed in Live a moment before Play, before any poll has seen it."""
+    fake, layer = rig
+    assert wait_until(lambda: layer.state()["record_mode"] is False)
+    arm(fake)
+    res = layer.play()
+    assert res.ok, res.reason
+    assert after_start(fake) == [("/live/song/continue_playing", [])]
+    assert fake.song.record_mode is True
+
+
+def test_armed_play_unconfirmed_when_transport_frozen(rig: Rig) -> None:
+    fake, layer = rig
+    with fake.lock:
+        fake.song.tempo = 0.0
+    arm(fake)
+    res = layer.play()
+    assert res.status == "unconfirmed" and "isn't moving" in res.reason
+    assert after_start(fake) == [("/live/song/continue_playing", [])]
+
+
+def test_armed_play_reports_a_dropped_flag(rig: Rig) -> None:
+    """If Live drops record_mode at the start anyway, Play doesn't call it recording."""
+    fake, layer = rig
+    with fake.lock:
+        fake.song.record_mode = False  # Live itself has let go ...
+        fake._stale["record_mode"] = (True, 1)  # ... but the read before Play still says on
+    res = layer.play()
+    assert res.status == "unconfirmed" and "dropped record_mode" in res.reason
+    assert after_start(fake) == [("/live/song/continue_playing", [])]
+
+
+def test_armed_play_unreachable_when_the_flag_cant_be_read(rig: Rig) -> None:
+    fake, layer = rig
+    fake.ignore = {"/live/song/get/record_mode"}
+    res = layer.play()
+    assert res.status == "unreachable"
+    assert not fake.song.playing, "nothing sent without knowing whether Live records"
+
+
+def test_unarmed_play_unchanged(rig: Rig) -> None:
+    fake, layer = rig
+    with fake.lock:
+        fake.song.last_stop = 4.0
+    assert layer.locate(32).ok
+    res = layer.play()
+    assert res.ok, res.reason
+    sent = after_start(fake)
+    assert sent[0] == ("/live/song/continue_playing", [])
+    assert sent[1] == (LOCATE, [32.0])
+
+
+def test_locate_while_playing_armed_is_refused(rig: Rig) -> None:
+    fake, layer = rig
+    assert layer.play().ok
+    arm(fake)
+    with fake.lock:
+        n = len(fake.received)
+    res = layer.locate(32)
+    assert res.status == "refused"
+    assert res.reason.startswith("record armed: stop or disarm to move the playhead")
+    assert sets_since(fake, n) == 0
+    with fake.lock:
+        assert fake.song.record_mode is True and fake.takes_ended == 0
+
+
+def test_locate_while_playing_after_disarm(rig: Rig) -> None:
+    fake, layer = rig
+    assert layer.play().ok
+    arm(fake)
+    assert layer.locate(32).status == "refused"
+    assert layer.set_record_mode(False).ok
+    res = layer.locate(32)
+    assert res.ok, res.reason
 
 
 def test_mute_and_unmute(rig: Rig) -> None:
