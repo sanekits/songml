@@ -676,6 +676,72 @@ def test_loop_unreachable(rig: Rig) -> None:
     assert not any(a.startswith("/live/song/set/") for a in sent)
 
 
+# -- record arm (songml#53) ----------------------------------------------------------
+
+
+def test_state_reports_record_mode_from_live(rig: Rig) -> None:
+    # Arming in Live itself shows in the next state read: the flag is ground truth.
+    fake, layer = rig
+    assert wait_until(lambda: layer.state()["record_mode"] is False)
+    with fake.lock:
+        fake.song.record_mode = True
+    assert wait_until(lambda: layer.state()["record_mode"] is True)
+    with fake.lock:
+        fake.song.record_mode = False
+    assert wait_until(lambda: layer.state()["record_mode"] is False)
+
+
+def test_record_arm_and_disarm(rig: Rig) -> None:
+    fake, layer = rig
+    res = layer.set_record_mode(True)
+    assert res.ok, res.reason
+    assert res.state["record_mode"] is True and fake.song.record_mode is True
+    assert ("/live/song/set/record_mode", [1]) in fake.received
+    res = layer.set_record_mode(False)
+    assert res.ok and res.state["record_mode"] is False and fake.song.record_mode is False
+
+
+def test_record_arm_while_playing(rig: Rig) -> None:
+    # Live takes the flag during playback: no transport guard, and Play isn't re-sent.
+    fake, layer = rig
+    assert layer.play().ok
+    res = layer.set_record_mode(True)
+    assert res.ok, res.reason
+    assert fake.song.playing and fake.song.record_mode
+
+
+def test_record_arm_confirms_through_stale_reads(rig: Rig) -> None:
+    fake, layer = rig
+    fake.stale_record_reads = 2
+    res = layer.set_record_mode(True)
+    assert res.ok, res.reason
+    assert res.state["record_mode"] is True
+
+
+def test_record_arm_unconfirmed_when_ignored(rig: Rig) -> None:
+    # A set Live never applies reads back off: unconfirmed, and the state says off.
+    fake, layer = rig
+    fake.ignore = {"/live/song/set/record_mode"}
+    res = layer.set_record_mode(True)
+    assert res.status == "unconfirmed" and "record_mode is False" in res.reason
+    assert res.state["record_mode"] is False
+
+
+@pytest.mark.parametrize("on", [1, 0, "true", None])
+def test_record_arm_refuses_non_bool(rig: Rig, on: object) -> None:
+    fake, layer = rig
+    res = layer.set_record_mode(on)
+    assert res.status == "refused" and "boolean" in res.reason
+    assert fake.received == []
+
+
+def test_record_arm_unreachable(rig: Rig) -> None:
+    fake, layer = rig
+    fake.silent = True
+    assert layer.set_record_mode(True).status == "unreachable"
+    assert "/live/song/set/record_mode" not in {a for a, _ in fake.received}
+
+
 def test_mute_and_unmute(rig: Rig) -> None:
     fake, layer = rig
     assert wait_until(lambda: len(layer.state()["tracks"]) == 4)

@@ -27,7 +27,8 @@ Faults for tests: ``silent`` (receive but never answer), ``ignore`` (addresses w
 *effects and replies* are dropped), and ``reply_delay`` (seconds added before each reply).
 ``stale_loop_reads`` makes the next N reads of a loop property after its set return the
 old value (AbletonOSC answers a same-tick read before the write lands); ``stale_tempo_reads``
-does the same for ``set/tempo`` (the studio end of the tempo bridge, songml#45).
+does the same for ``set/tempo`` (the studio end of the tempo bridge, songml#45), and
+``stale_record_reads`` for ``set/record_mode`` (record arm, songml#53).
 ``drop_playing_locates`` loses the next N ``set/current_song_time`` sent while the
 transport runs (songml#41: the locate-while-playing re-send). ``int_mutes`` answers ``track/get/mute`` with int 0/1 instead of T/F, which real
 AbletonOSC may do.
@@ -83,6 +84,9 @@ class FakeSong:
     loop: bool = False
     loop_start: float = 0.0
     loop_length: float = 16.0
+    # Live's Arrangement Record button (Song.record_mode, songml#53). Tests flip it directly
+    # to model Les arming in Live itself.
+    record_mode: bool = False
 
 
 class FakeAbletonOSC:
@@ -105,6 +109,7 @@ class FakeAbletonOSC:
         self.int_mutes = False
         self.stale_loop_reads = 0
         self.stale_tempo_reads = 0
+        self.stale_record_reads = 0
         self._stale: dict[str, tuple[OSCArg, int]] = {}  # prop -> (old value, reads left)
         # Seconds after continue/start_playing during which a locate is dropped (rig M2).
         self.start_latency = 0.0
@@ -177,6 +182,7 @@ class FakeAbletonOSC:
             "/live/song/get/loop": lambda: [s.loop],
             "/live/song/get/loop_start": lambda: [float(s.loop_start)],
             "/live/song/get/loop_length": lambda: [float(s.loop_length)],
+            "/live/song/get/record_mode": lambda: [s.record_mode],
         }
         if address == "/live/test":
             return [(address, ["ok"])]
@@ -232,6 +238,11 @@ class FakeAbletonOSC:
                 self._stale[prop] = (old, self.stale_loop_reads)
             # Live's loop is a bool; an int 0/1 sets it too.
             setattr(s, prop, bool(args[0]) if prop == "loop" else float(args[0]))
+            return []
+        if address == "/live/song/set/record_mode":
+            if self.stale_record_reads:
+                self._stale["record_mode"] = (s.record_mode, self.stale_record_reads)
+            s.record_mode = bool(args[0])  # Live takes 0/1 for the bool
             return []
         if address == "/live/song/set/tempo":
             if self.stale_tempo_reads:

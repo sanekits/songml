@@ -82,6 +82,10 @@ LOOP_LENGTH = "/live/song/get/loop_length"
 # the track list's 1 Hz: it changes rarely, and a brace/loop command's re-read updates it
 # at once.
 LOOP_QUERIES = (LOOP, LOOP_START, LOOP_LENGTH)
+# Live's Arrangement Record button (songml#53). Polled with the transport at 4 Hz, since
+# Play's armed colour follows it, but not part of the transport freshness a waking state()
+# waits on: reachability stays is_playing + current_song_time.
+RECORD_MODE = "/live/song/get/record_mode"
 NUM_TRACKS = "/live/song/get/num_tracks"
 TRACK_DATA = "/live/song/get/track_data"
 # track.group_track comes back as the parent group's index in song.tracks, or nil at the
@@ -427,6 +431,7 @@ class MixLayer:
             if now >= next_transport:
                 for address in TRANSPORT_QUERIES:
                     self._fire(address)
+                self._fire(RECORD_MODE)
                 next_transport = now + self.t.transport_interval
             if now >= next_tracks:
                 self._fire(NUM_TRACKS)
@@ -459,6 +464,7 @@ class MixLayer:
             loop_on = self._value(LOOP)
             loop_start = self._value(LOOP_START)
             loop_length = self._value(LOOP_LENGTH)
+            record = self._value(RECORD_MODE)
             return {
                 "live": "ok" if reachable else "unreachable",
                 "reason": None if reachable else self.unreachable_reason,
@@ -474,6 +480,8 @@ class MixLayer:
                     "start": float(loop_start) if loop_start is not None else None,
                     "length": float(loop_length) if loop_length is not None else None,
                 },
+                # Live's read-back only: None until a read answers (songml#53).
+                "record_mode": bool(record) if record is not None else None,
                 "transport_age_ms": _ms(transport_age),
                 "tracks": [dict(t) for t in self._tracks],
                 "tracks_rev": self._tracks_rev,
@@ -695,7 +703,7 @@ class MixLayer:
         if self._query(LOOP) is None:
             return self._unreachable()
         self._send("/live/song/set/loop", [int(on)])
-        return self._confirm_loop({LOOP: on})
+        return self._confirm_song({LOOP: on})
 
     def brace(self, start: object, length: object) -> CommandResult:
         """Set the brace to ``length`` beats from beat ``start`` and switch looping on."""
@@ -708,11 +716,11 @@ class MixLayer:
         self._send("/live/song/set/loop_start", [float(start)])
         self._send("/live/song/set/loop_length", [float(length)])
         self._send("/live/song/set/loop", [1])
-        return self._confirm_loop(
+        return self._confirm_song(
             {LOOP_START: float(start), LOOP_LENGTH: float(length), LOOP: True}
         )
 
-    def _confirm_loop(self, want: dict[str, bool | float]) -> CommandResult:
+    def _confirm_song(self, want: dict[str, bool | float]) -> CommandResult:
         reason = ""
         for attempt in range(PLAY_LOCATE_TRIES):
             if attempt:
@@ -732,6 +740,20 @@ class MixLayer:
                 return self._result("ok")
             reason = ", ".join(wrong)
         return self._unconfirmed(reason)
+
+    # -- record arm (songml#53) --------------------------------------------------------
+    # The global Arrangement Record flag. Play stays the ordinary Play: Live records because
+    # the flag is set. Live accepts the flag while playing, so it isn't guarded on the
+    # transport; the set re-reads until Live reports what was sent, as the loop does.
+
+    def set_record_mode(self, on: object) -> CommandResult:
+        """Arm or disarm Live's arrangement record."""
+        if not isinstance(on, bool):
+            return self._result("refused", f"on must be a boolean, not {on!r}")
+        if self._query(RECORD_MODE) is None:
+            return self._unreachable()
+        self._send("/live/song/set/record_mode", [int(on)])
+        return self._confirm_song({RECORD_MODE: on})
 
     def mute(self, index: object, name: object, mute: object) -> CommandResult:
         if isinstance(index, bool) or not isinstance(index, int) or index < 0:

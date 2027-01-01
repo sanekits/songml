@@ -57,6 +57,7 @@ WRITES = {
     "/live/song/set/loop_start",
     "/live/song/set/loop_length",
     "/live/track/set/mute",
+    "/live/song/set/record_mode",
 }
 
 
@@ -207,6 +208,27 @@ def test_transport_and_loop_reach_only_their_room(rooms: Rooms, room: str) -> No
     assert rooms.writes(OTHER[room]) == set()
     with rooms.fake(OTHER[room]).lock:
         assert rooms.fake(OTHER[room]).song.playing is False
+
+
+@pytest.mark.parametrize("room", ["mixroom", "studio"])
+def test_record_arm_reaches_only_its_room(rooms: Rooms, room: str) -> None:
+    # songml#53: the box shows the targeted room's flag; a set reaches only that Live.
+    status, body = rooms.command(room, "record", on=True)
+    assert (status, body["state"]["record_mode"]) == (200, True)
+    assert rooms.writes(room) == {"/live/song/set/record_mode"}
+    assert rooms.writes(OTHER[room]) == set()
+    with rooms.fake(OTHER[room]).lock:
+        assert rooms.fake(OTHER[room]).song.record_mode is False
+    assert wait_until(lambda: rooms.state(OTHER[room])["record_mode"] is False)
+    # Armed in the other room's Live: that room's state shows it, this room's is unmoved.
+    with rooms.fake(OTHER[room]).lock:
+        rooms.fake(OTHER[room]).song.record_mode = True
+    assert wait_until(lambda: rooms.state(OTHER[room])["record_mode"] is True)
+    assert rooms.state(room)["record_mode"] is True
+    with rooms.fake(room).lock:
+        rooms.fake(room).song.record_mode = False  # disarmed in this room's Live
+    assert wait_until(lambda: rooms.state(room)["record_mode"] is False)
+    assert rooms.state(OTHER[room])["record_mode"] is True
 
 
 def test_studio_polls_only_while_targeted(rooms: Rooms) -> None:

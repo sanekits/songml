@@ -113,7 +113,7 @@ def test_state_404_without_mixroom(tmp_path) -> None:
 
 def test_unknown_mix_command_404(served) -> None:
     _, _, cls = served
-    assert post(cls, "/api/mix/record", {"token": TOKEN, "room": "mixroom"})[0] == 404
+    assert post(cls, "/api/mix/overdub", {"token": TOKEN, "room": "mixroom"})[0] == 404
 
 
 # -- token ---------------------------------------------------------------------------
@@ -270,6 +270,24 @@ def test_brace_and_loop_refusals(served) -> None:
     assert fake.song.loop is False
 
 
+def test_record_route(served) -> None:
+    fake, _, cls = served
+    assert wait_until(lambda: state(cls)["record_mode"] is False)
+    status, body = post(cls, "/api/mix/record", {"token": TOKEN, "room": "mixroom", "on": True})
+    assert (status, body["ok"]) == (200, True)
+    assert body["state"]["record_mode"] is True and fake.song.record_mode is True
+    with fake.lock:
+        fake.song.record_mode = False  # disarmed in Live
+    assert wait_until(lambda: state(cls)["record_mode"] is False)
+    status, body = post(cls, "/api/mix/record", {"token": TOKEN, "room": "mixroom", "on": 1})
+    assert (status, body["status"]) == (409, "refused")
+    with fake.lock:
+        fake.ignore.add("/live/song/set/record_mode")
+    status, body = post(cls, "/api/mix/record", {"token": TOKEN, "room": "mixroom", "on": True})
+    assert (status, body["status"]) == (504, "unconfirmed")
+    assert body["state"]["record_mode"] is False
+
+
 def test_unconfirmed_is_504(served) -> None:
     fake, _, cls = served
     with fake.lock:
@@ -356,9 +374,19 @@ def test_panel_has_loop_controls() -> None:
     assert "body.loop-arm .song .strip{touch-action:none" in page
 
 
+def test_panel_has_record_arm() -> None:
+    page = _page(editable=True, write_token=TOKEN, song_path="song.songml", mixroom=True)
+    assert 'class="mix-arm' in page and "Record arm" in page
+    # The box sits in the left cluster, after Stop and before the position controls.
+    assert page.index('class="mix-stop"') < page.index('class="mix-arm')
+    assert page.index('class="mix-arm') < page.index('class="mix-posctl"')
+    assert "command('record'" in page
+
+
 def test_no_loop_controls_without_panel() -> None:
     page = _page(editable=True, write_token=TOKEN, song_path="song.songml")
     assert "mix-loop" not in page and "mix-brace" not in page and "loop-arm" not in page
+    assert "mix-arm" not in page
 
 
 def test_no_panel_without_token() -> None:
